@@ -161,7 +161,8 @@ internal sealed class DownloadQueueState
         return selected;
     }
     internal DownloadQueueAppendResult AppendAutomaticFavorites(IEnumerable<TrackRow> tracks, AudioQuality quality,
-        ICollection<TrackRow>? completedCandidates = null, Func<IEnumerable<DownloadEntry>, bool>? admit = null, bool requeueExisting = false)
+        ICollection<TrackRow>? completedCandidates = null, Func<IEnumerable<DownloadEntry>, bool>? admit = null, bool requeueExisting = false,
+        bool resumeInterrupted = false)
     {
         VerifyAccess();
         var byId = Entries.ToDictionary(entry => entry.Track.Id, StringComparer.Ordinal);
@@ -179,7 +180,8 @@ internal sealed class DownloadQueueState
             }
             if (entry.SkipFavoritesDownload || !track.Available) continue;
             if (completedCandidates is not null && entry.State == DownloadEntryState.Completed) completed.Add(track);
-            if (requeueExisting && entry.State is (DownloadEntryState.Removed or DownloadEntryState.Unavailable))
+            if (requeueExisting && entry.State is (DownloadEntryState.Removed or DownloadEntryState.Unavailable)
+                || resumeInterrupted && entry.ResumeAutomaticallyOnStartup && track.HasTrackMetadata)
                 requeued.Add(entry, track);
         }
         var changed = added.Count > 0 || requeued.Count > 0;
@@ -222,7 +224,8 @@ internal sealed class DownloadQueueState
         {
             if (!requeued.TryGetValue(entry, out var track)) return entry;
             var candidate = new DownloadEntry(entry.Track, entry.AutomaticFavoriteQuality);
-            candidate.SetState(entry.State);
+            candidate.Restore(entry.State, entry.Bytes, entry.Attempts, entry.Error, entry.RemovedFromCollection,
+                entry.SkipFavoritesDownload, entry.DeferredFavorite, entry.ResumeAutomaticallyOnStartup);
             candidate.RequeueAutomaticFavorite(track, quality);
             return candidate;
         }

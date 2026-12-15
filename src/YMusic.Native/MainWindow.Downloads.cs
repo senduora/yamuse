@@ -33,6 +33,7 @@ public partial class MainWindow
     private bool _offlineMaintenance;
     private bool _clearOfflineConfirmationPending;
     private bool _favoritesSnapshotReady;
+    private PlaylistDetails? _activeAutoFavorites;
     private PlaylistDetails? _pendingAutoFavorites;
     private readonly Dictionary<string, TrackRow> _pendingConfirmedFavorites = new(StringComparer.Ordinal);
     private readonly HashSet<string> _deletedUntilFavoritesRefresh = new(StringComparer.Ordinal);
@@ -73,10 +74,12 @@ public partial class MainWindow
         }
         DownloadPlaylistButton.IsEnabled = !_offlineMaintenance && _downloadCts is null && _session is not null && (!favorites || _favoritesSnapshotReady);
         if (RefreshCompactDownloadAction()) return;
-        if (favorites && _libraryCts is not null && !_favoritesSnapshotReady)
+        if (favorites && !_favoritesSnapshotReady && (_libraryCts is not null || _favoritesRefreshFailed))
         {
             DownloadPlaylistButton.Content = "↓ Скачать Мне нравится целиком";
-            PlaylistDownloadText.Text = "Обновляем список избранного…";
+            PlaylistDownloadText.Text = _favoritesRefreshFailed
+                ? "Список не обновлён. Нажмите «Обновить раздел»."
+                : "Обновляем список избранного…";
             return;
         }
         try
@@ -112,6 +115,12 @@ public partial class MainWindow
     private Task StartDownloadBatchAsync(IEnumerable<TrackRow> tracks, string label, PlaylistDetails? playlist, bool automatic)
         => AdmitDownloadBatchAsync(tracks, label, playlist, automatic, automaticAfterRemoval: false);
 
+    // A restored automatic entry can be waiting for metadata. Only an explicit
+    // pause or suspension should stop unrelated, newly verified favorites.
+    private bool HasBlockingDownloadPause => _downloadQueue.HasPaused && (!DownloadQueueBelongsToActiveAccount
+        || _downloadQueue.Suspended || _downloadQueue.Entries.Any(entry => !entry.SkipFavoritesDownload
+            && entry.State is (DownloadEntryState.Paused or DownloadEntryState.Suspended) && !entry.ResumeAutomaticallyOnStartup));
+
     private Task AdmitDownloadBatchAsync(IEnumerable<TrackRow> tracks, string label, PlaylistDetails? playlist, bool automatic, bool automaticAfterRemoval)
     {
         if (!_offline.IsAvailable) return Task.CompletedTask;
@@ -130,16 +139,17 @@ public partial class MainWindow
         }
         if (automatic && (DownloadCheckpointBlocksAutomaticWork || DownloadQueueRestorePending
             || automaticAfterRemoval && !CanRestartAutoFavoritesAfterRemoval()
-            || !automaticAfterRemoval && (_downloadsAutoSuspended || _downloadQueue.HasPaused))) return Task.CompletedTask;
+            || !automaticAfterRemoval && (_downloadsAutoSuspended || HasBlockingDownloadPause))) return Task.CompletedTask;
         var confirmedOnlyAfterRemoval = automaticAfterRemoval && playlist is null && _downloadQueue.HasPaused;
+        var appendWhileWaiting = automatic && !automaticAfterRemoval && _downloadQueue.HasPaused;
         if (confirmedOnlyAfterRemoval && !DownloadQueueBelongsToActiveAccount) return Task.CompletedTask;
         if (automatic && DownloadQueueBelongsToActiveAccount
-            && (confirmedOnlyAfterRemoval || _downloadQueue.Entries.Any(entry => entry.State == DownloadEntryState.Failed)))
+            && (confirmedOnlyAfterRemoval || appendWhileWaiting || _downloadQueue.Entries.Any(entry => entry.State == DownloadEntryState.Failed)))
         {
             var completedCandidates = new List<TrackRow>();
             var eligible = tracks.Where(track => !IsAutoRedownloadBlocked(track.Id));
             var appended = _downloadQueue.AppendAutomaticFavorites(eligible, SelectedQuality, completedCandidates,
-                CanAdmitCurrentDownloadQueue, requeueExisting: true);
+                CanAdmitCurrentDownloadQueue, requeueExisting: true, resumeInterrupted: appendWhileWaiting && playlist is not null);
             if (appended == DownloadQueueAppendResult.Rejected)
             {
                 SetStatus(AutomaticDownloadAdmissionMessage, true);
@@ -160,10 +170,9 @@ public partial class MainWindow
             }
             if (automaticAfterRemoval && playlist is not null) _autoFavoritesRemovalRestart = null;
             HashSet<DownloadEntry>? resumeEntries = null;
-            if (confirmedOnlyAfterRemoval)
+            if (confirmedOnlyAfterRemoval || appendWhileWaiting)
             {
-                // Only run the independently confirmed tracks. The interrupted
-                // batch still needs the verified collection or an explicit Continue.
+                // Never let BeginRun pick up another entry still waiting for metadata.
                 var confirmedIds = eligible.Select(track => track.Id).ToHashSet(StringComparer.Ordinal);
                 resumeEntries = _downloadQueue.Entries.Where(entry => entry.State == DownloadEntryState.Queued
                     && entry.AutomaticFavoriteQuality is not null && confirmedIds.Contains(entry.Track.Id)).ToHashSet();
@@ -217,6 +226,8 @@ public partial class MainWindow
         var automatic = _downloadQueueAutomatic;
         var playlist = automaticFavoritesSnapshot ?? (appendedFavoritesOnly ? null : _downloadQueuePlaylist);
         var rememberPlaylist = automaticFavoritesSnapshot is not null || !_downloadQueuePlaylistHistoryOnly;
+        _activeAutoFavorites = automatic && !retryFailed && resumeEntries is null && rememberPlaylist
+            && selected.Length == _downloadQueue.Entries.Count ? playlist : null;
         var playlistQuality = automaticFavoritesSnapshot is null ? quality : favoritesQuality;
         var accountGeneration = _downloadQueueAccountGeneration;
         var accountUid = _downloadQueueAccountUid;
@@ -246,7 +257,6 @@ public partial class MainWindow
             var next = 0;
             var offlineChanged = false;
             var initialRejectionVersion = _offline.DownloadVerificationRejectionVersion;
-            HashSet<DownloadEntry>? inspectedHistory = null;
             HashSet<DownloadEntry> likelyTransfers = [];
             try
             {
@@ -256,50 +266,19 @@ public partial class MainWindow
                 // Estimate the initial transfer cohort by metadata. Workers add
                 // damaged candidates to the cohort after verification and before
                 // opening audio, without hashing newly selected rows twice.
-                var (work, missingCompleted) = await Task.Run(async () =>
+                var work = await Task.Run(() =>
                 {
                     var lookup = _offline.CaptureTrackLookup();
-                    var work = selected.Where(entry =>
+                    return selected.Where(entry =>
                     {
                         cts.Token.ThrowIfCancellationRequested();
                         var existing = lookup(entry.Track);
                         return existing is null || !((automatic || entry.AutomaticFavoriteQuality is not null) && !retryFailed
                             || AudioQualityPolicy.IsSufficient(existing.Codec, existing.QualityBitrate, entry.AutomaticFavoriteQuality ?? quality));
                     }).ToArray();
-                    var missing = new List<TrackRow>();
-                    if (completedFavorites is not null)
-                    {
-                        foreach (var tracks in completedFavorites.Chunk(OfflineLibrary.DownloadVerificationBatchSize))
-                        {
-                            try
-                            {
-                                using var verified = await _offline.HoldDownloadCacheBatchAsync(
-                                    tracks.Select(track => new OfflineLibrary.DownloadCacheRequest(track)).ToArray(), cts.Token).ConfigureAwait(false);
-                                for (var i = 0; i < tracks.Length; i++)
-                                {
-                                    var result = verified[i];
-                                    if (result.Item is null && result.Unavailable is null) missing.Add(tracks[i]);
-                                }
-                            }
-                            catch (IOException) { /* Recheck these history entries on the next verified refresh. */ }
-                        }
-                    }
-                    return (work, missing);
                 }, cts.Token);
                 cts.Token.ThrowIfCancellationRequested();
                 if (accountGeneration != _accountGeneration) { SuspendDownloadQueueForAccountChange(); cts.Token.ThrowIfCancellationRequested(); }
-                var reopeningRejected = false;
-                var reopened = _autoFavoritesEnabled && missingCompleted.Count > 0
-                    ? _downloadQueue.RequeueMissingCompletedFavorites(missingCompleted.Where(track => _favoriteTrackIds.Contains(track.Id)).ToArray(),
-                        favoritesQuality, CanAdmitCurrentDownloadQueue, out reopeningRejected)
-                    : [];
-                if (reopened.Length > 0)
-                {
-                    inspectedHistory = reopened.ToHashSet();
-                    selected = [.. selected, .. reopened];
-                    work = [.. work, .. reopened];
-                    RefreshDownloadCenter();
-                }
                 likelyTransfers = work.ToHashSet();
                 operation = new CompactDownloadOperation(work, playlist, accountGeneration, () => RefreshCompactDownloadAction());
                 _compactDownloadOperation = operation;
@@ -309,11 +288,38 @@ public partial class MainWindow
                     await _offline.RememberPlaylistAsync(playlist, playlistQuality, cts.Token);
                     offlineChanged = true;
                 }
-                // The fixed worker pool follows this batch's settings snapshot. Metadata stays
-                // in the snapshot; audio is streamed to disk with bounded buffers.
-                await Task.WhenAll(Enumerable.Range(0, Math.Min(concurrentDownloads, selected.Length)).Select(_ => WorkerAsync()));
+                // Cached batches hold the library write lock while hashing. Give new
+                // favorites the workers first, without reordering the queue or playlist.
+                if (_downloadIsAutomatic && work.Length > 0 && work.Length < selected.Length)
+                {
+                    await RunWorkersAsync(work);
+                    cts.Token.ThrowIfCancellationRequested();
+                    await RunWorkersAsync(selected.Where(entry => !likelyTransfers.Contains(entry)).ToArray());
+                }
+                else await RunWorkersAsync(selected);
                 cts.Token.ThrowIfCancellationRequested();
-                _downloadsAutoSuspended = _downloadQueue.HasPaused;
+                var reopeningRejected = false;
+                if (completedFavorites is { Count: > 0 } && _autoFavoritesEnabled)
+                {
+                    // An earlier failure keeps the old queue alive. Recheck its
+                    // completed entries only after serving the newly admitted work.
+                    var missing = await Task.Run(() => MissingCompletedFavoritesAsync(completedFavorites, cts.Token), cts.Token);
+                    cts.Token.ThrowIfCancellationRequested();
+                    if (accountGeneration != _accountGeneration) { SuspendDownloadQueueForAccountChange(); cts.Token.ThrowIfCancellationRequested(); }
+                    var reopened = _autoFavoritesEnabled && missing.Count > 0
+                        ? _downloadQueue.RequeueMissingCompletedFavorites(missing.Where(track => _favoriteTrackIds.Contains(track.Id)).ToArray(),
+                            favoritesQuality, CanAdmitCurrentDownloadQueue, out reopeningRejected)
+                        : [];
+                    if (reopened.Length > 0)
+                    {
+                        selected = [.. selected, .. reopened];
+                        foreach (var entry in reopened) operation.Include(entry);
+                        RefreshDownloadCenter();
+                        await RunWorkersAsync(reopened, checkedHistory: true);
+                        cts.Token.ThrowIfCancellationRequested();
+                    }
+                }
+                _downloadsAutoSuspended = HasBlockingDownloadPause;
                 if (reopeningRejected) SetStatus(AutomaticDownloadAdmissionMessage, true);
                 else ReportDownloadOutcome();
             }
@@ -381,7 +387,10 @@ public partial class MainWindow
                 }
                 var refreshBatchCopies = CanRefreshBatchCopies();
                 if (ReferenceEquals(_downloadCts, cts))
-                { _downloadCts = null; _downloadTask = null; _downloadIsAutomatic = false; _appendedFavoritesCts = null; }
+                {
+                    _downloadCts = null; _downloadTask = null; _downloadIsAutomatic = false;
+                    _appendedFavoritesCts = null; _activeAutoFavorites = null;
+                }
                 appendedFavoritesCts?.Dispose();
                 cts.Dispose();
                 if (!_closed)
@@ -395,21 +404,27 @@ public partial class MainWindow
                 }
             }
 
-            async Task WorkerAsync()
+            Task RunWorkersAsync(DownloadEntry[] batch, bool checkedHistory = false)
             {
-                while (next < selected.Length)
+                next = 0;
+                return Task.WhenAll(Enumerable.Range(0, Math.Min(concurrentDownloads, batch.Length)).Select(_ => WorkerAsync(batch, checkedHistory)));
+            }
+
+            async Task WorkerAsync(DownloadEntry[] batch, bool checkedHistory)
+            {
+                while (next < batch.Length)
                 {
                     cts.Token.ThrowIfCancellationRequested();
                     var start = next++;
-                    var entry = selected[start];
-                    if (likelyTransfers.Contains(entry))
+                    var entry = batch[start];
+                    if (checkedHistory || likelyTransfers.Contains(entry))
                     {
-                        await ProcessEntryAsync(entry, inspectedHistory?.Contains(entry) == true);
+                        await ProcessEntryAsync(entry, checkedHistory);
                         continue;
                     }
-                    while (next < selected.Length && next - start < OfflineLibrary.DownloadVerificationBatchSize
-                        && !likelyTransfers.Contains(selected[next])) next++;
-                    var entries = selected[start..next];
+                    while (next < batch.Length && next - start < OfflineLibrary.DownloadVerificationBatchSize
+                        && !likelyTransfers.Contains(batch[next])) next++;
+                    var entries = batch[start..next];
                     var requests = entries.Select(item =>
                     {
                         var track = item.Track;
@@ -527,6 +542,22 @@ public partial class MainWindow
             }
         }
     }
+    private async Task<List<TrackRow>> MissingCompletedFavoritesAsync(IReadOnlyList<TrackRow> completed, CancellationToken token)
+    {
+        var missing = new List<TrackRow>();
+        foreach (var tracks in completed.Chunk(OfflineLibrary.DownloadVerificationBatchSize))
+        {
+            try
+            {
+                using var verified = await _offline.HoldDownloadCacheBatchAsync(
+                    tracks.Select(track => new OfflineLibrary.DownloadCacheRequest(track)).ToArray(), token).ConfigureAwait(false);
+                for (var i = 0; i < tracks.Length; i++)
+                    if (verified[i] is { Item: null, Unavailable: null }) missing.Add(tracks[i]);
+            }
+            catch (IOException) { /* Recheck these history entries on the next verified refresh. */ }
+        }
+        return missing;
+    }
     private void ReportDownloadOutcome()
     {
         var progress = PlaylistTransferProgress.Read(_downloadQueue.Entries);
@@ -541,7 +572,10 @@ public partial class MainWindow
     }
     private void BeginFavoritesRefresh()
     {
-        UpdatePlaylistDownloadedStatus();
+        var retry = _favoritesRefreshFailed;
+        _favoritesRefreshFailed = false;
+        if (retry && _section == "favorites") UpdateCount();
+        else UpdatePlaylistDownloadedStatus();
     }
     private void ClearPendingAutoFavorites()
     {
@@ -568,7 +602,7 @@ public partial class MainWindow
         if (!_autoFavoritesEnabled) return;
         if (_offlineMaintenance ? !CanStageFavoritesDuringClear() && !CanStageFavoritesDuringRemoval()
             : !CanRestartAutoFavoritesAfterRemoval() && !DownloadQueueRestorePending && !DownloadQueueRestoreCanRetry && !DownloadCheckpointBlocksAutomaticWork
-                && (_downloadsAutoSuspended || _downloadQueue.HasPaused)) return;
+                && (_downloadsAutoSuspended || HasBlockingDownloadPause)) return;
         // Confirmed metadata is already available. A held/failed full refresh
         // must not postpone this track or erase earlier pending confirmed likes.
         _pendingConfirmedFavorites[row.Id] = row;
@@ -578,6 +612,7 @@ public partial class MainWindow
     private void ScheduleAutoFavoritesFromSnapshot(bool collectionRefreshed)
     {
         _favoritesSnapshotReady = true;
+        var hadDeletions = _deletedUntilFavoritesRefresh.Count > 0;
         if (collectionRefreshed && !_offlineMaintenance) _deletedUntilFavoritesRefresh.Clear();
         UpdatePlaylistDownloadedStatus();
         if (!_offline.IsAvailable) return;
@@ -602,7 +637,12 @@ public partial class MainWindow
             return;
         }
         if (_downloadsAutoSuspended) return;
-        if (!_downloadQueue.HasPaused) _pendingAutoFavorites = FavoritesDownloadSnapshot();
+        // A warm reopen reuses the same row objects. Changed membership, order
+        // or metadata still schedules a follow-up, including a forced refresh.
+        if (collectionRefreshed && !hadDeletions && HasActiveOwnedDownload
+            && _activeAutoFavorites is { Owner: LocalFavoritesOwner, Kind: LocalFavoritesKind } active
+            && active.Tracks.SequenceEqual(_favoritesCache)) return;
+        if (!HasBlockingDownloadPause) _pendingAutoFavorites = FavoritesDownloadSnapshot();
         else if (!_downloadQueue.Entries.Any(entry => entry.ResumeAutomaticallyOnStartup)) return;
         TryStartPendingAutoFavorites();
     }
@@ -638,20 +678,18 @@ public partial class MainWindow
                 return;
             }
         }
-        var hasPaused = _downloadQueue.HasPaused;
-        if (hasPaused && !_downloadsAutoSuspended && _favoritesSnapshotReady && _verifiedFavoritesGeneration == _accountGeneration
+        var blockingPause = HasBlockingDownloadPause;
+        if (_downloadQueue.HasPaused && (blockingPause || _pendingAutoFavorites is null)
+            && !_downloadsAutoSuspended && _favoritesSnapshotReady && _verifiedFavoritesGeneration == _accountGeneration
             && _favoritesAccountUid == _account?.Uid && DownloadQueueBelongsToActiveAccount && !_downloadQueue.Suspended)
         {
-            // A verified like can include an edition whose metadata is still missing.
-            var idsWithMissingMetadata = _favoritesCache.Where(track => !track.HasTrackMetadata)
-                .Select(track => track.Id).ToHashSet(StringComparer.Ordinal);
-            var verifiedEditions = _favoritesCache.Where(track => idsWithMissingMetadata.Contains(track.Id)
-                && track.HasTrackMetadata && track.Available && TryTrackReference(track) is { } reference
+            // A mixed queue may resume only the exact interrupted editions.
+            var verifiedEditions = _favoritesCache.Where(track => track.HasTrackMetadata && track.Available && TryTrackReference(track) is { } reference
                 && (reference.AlbumId is null || reference.AlbumId == track.AlbumId))
                 .Select(track => track.RequestId).ToHashSet(StringComparer.Ordinal);
             var resumeEntries = _downloadQueue.Entries.Where(entry => entry.ResumeAutomaticallyOnStartup
                 && !entry.SkipFavoritesDownload && _favoriteTrackIds.Contains(entry.Track.Id)
-                && (!idsWithMissingMetadata.Contains(entry.Track.Id) || verifiedEditions.Contains(entry.Track.RequestId))
+                && entry.Track.Available && verifiedEditions.Contains(entry.Track.RequestId)
                 && !IsAutoRedownloadBlocked(entry.Track.Id)).ToHashSet();
             if (resumeEntries.Count > 0)
             {
@@ -659,7 +697,7 @@ public partial class MainWindow
                 return;
             }
         }
-        var waitingForVerifiedCollection = _downloadsAutoSuspended || hasPaused;
+        var waitingForVerifiedCollection = _downloadsAutoSuspended || blockingPause;
         if (waitingForVerifiedCollection && !restartAfterRemoval) return;
         if (_pendingConfirmedFavorites.Count > 0)
         {

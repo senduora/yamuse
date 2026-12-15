@@ -528,6 +528,7 @@ internal sealed partial class NativePlayer : IDisposable
             : Ready && !_wpfBuffering;
         private TimeSpan _lastPosition;
         private TimeSpan? _pendingWpfSeek;
+        private bool _wpfEnded;
         internal TimeSpan Position
         {
             get
@@ -542,6 +543,15 @@ internal sealed partial class NativePlayer : IDisposable
                 if (_network is not null) _network.PlaybackSession.Position = value;
                 else
                 {
+                    if (_wpfEnded)
+                    {
+                        // A direct seek after MediaEnded can restart playback.
+                        // Read back the reset clock before seeking, otherwise
+                        // WPF can apply Stop's reset over the new position.
+                        Player.Stop();
+                        _ = Player.Position;
+                        _wpfEnded = false;
+                    }
                     Player.Position = value;
                     _pendingWpfSeek = value;
                 }
@@ -563,6 +573,7 @@ internal sealed partial class NativePlayer : IDisposable
         {
             _owner.BeforeDecoderTransportForChecks?.Invoke(RequestedSource, true);
             if (_network is not null) _network.Play(); else Player.Play();
+            _wpfEnded = false;
             HasPlayed = true;
         }
         internal void Pause()
@@ -743,7 +754,12 @@ internal sealed partial class NativePlayer : IDisposable
         }
         private static MusicException MissingAudioTrack() => new("В источнике отсутствует звуковая дорожка.");
         private void MediaFailed(object? sender, ExceptionEventArgs e) { if (!_closed && _network is null) _owner.OnMediaFailed(this, e.ErrorException); }
-        private void MediaEnded(object? sender, EventArgs e) { if (!_closed && _network is null) _owner.OnMediaEnded(this); }
+        private void MediaEnded(object? sender, EventArgs e)
+        {
+            if (_closed || _network is not null) return;
+            _wpfEnded = true;
+            _owner.OnMediaEnded(this);
+        }
         private void DetachWpfEvents()
         {
             Player.MediaOpened -= MediaOpened; Player.MediaFailed -= MediaFailed; Player.MediaEnded -= MediaEnded;

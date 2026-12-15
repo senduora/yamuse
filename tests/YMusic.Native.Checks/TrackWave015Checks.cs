@@ -1206,11 +1206,18 @@ internal static partial class Program
                 {
                     // WPF applies Position asynchronously after the network waiter can complete.
                     await Until(() => f.Player.Position.TotalSeconds is >= .9 and <= 1.1);
+                    // A decoder still in Play can pass through the requested position
+                    // even though the transport and timeline both say it is paused.
+                    await Task.Delay(350);
+                    var pausedPosition = f.Player.Position.TotalSeconds;
+                    Assert(pausedPosition is >= .9 and <= 1.1,
+                        $"the decoder kept moving after the paused end seek ({pausedPosition:F3} s)");
                     Assert(f.Player.HasSource && !f.Player.IsPlaying && ReferenceEquals(queue.Current, last),
                         "the late continuation changed the paused source after seek");
                     await w.HandleDesktopMediaCommandAsync(DesktopMediaAction.Play);
                     await w.HandleDesktopMediaCommandAsync(DesktopMediaAction.Play);
                     await Until(() => f.Feedback.Count(feedback => feedback == ("trackStarted", last.Id)) == 2);
+                    await Until(() => f.Player.Position.TotalSeconds > pausedPosition + .15);
                     Assert(f.Player.IsPlaying && f.FeedbackSources.Where(x => x.Track == last.Id)
                         .Select(x => (x.Session, x.Batch, x.Type)).SequenceEqual(new[]
                         { ("tw-1", "first-1", "trackStarted"), ("tw-1", "first-1", "trackFinished"), ("tw-1", "first-1", "trackStarted") }),

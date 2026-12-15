@@ -564,8 +564,10 @@ internal sealed class DownloadQueueStore
                 var state = saved.State is DownloadEntryState.Failed or DownloadEntryState.Unavailable or DownloadEntryState.Removed
                     ? saved.State : DownloadEntryState.Paused;
                 if (local is not null) state = DownloadEntryState.Completed;
+                // A completed automatic entry with no verified copy is missing work,
+                // not evidence that the user paused this queue.
                 var resumeAutomatically = state == DownloadEntryState.Paused
-                    && saved.State is (DownloadEntryState.Queued or DownloadEntryState.Resolving or DownloadEntryState.Downloading)
+                    && saved.State is (DownloadEntryState.Queued or DownloadEntryState.Resolving or DownloadEntryState.Downloading or DownloadEntryState.Completed)
                     && (snapshot.Automatic && snapshot.FavoritesBatch || saved.AutomaticFavoriteQuality is not null);
                 // Partial bytes do not survive a process restart.
                 entries.Add(new(row, state, local?.Bytes ?? 0, saved.Attempts,

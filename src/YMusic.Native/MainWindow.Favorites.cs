@@ -13,7 +13,7 @@ public partial class MainWindow
     private const int MaximumFavoritesMetadataRecoveryRequests = 32;
     private FavoritesCacheStore? _favoritesStore;
     private string? _favoritesAccountUid;
-    private bool _favoritesCacheRead, _favoritesCacheComplete;
+    private bool _favoritesCacheRead, _favoritesCacheComplete, _favoritesRefreshFailed;
     private int? _verifiedFavoritesGeneration;
     private long _favoritesLikeRevision;
     private DateTimeOffset _favoritesMetadataSavedUtc;
@@ -31,6 +31,7 @@ public partial class MainWindow
         _favoritesOpenRefresh = null;
         _favoritesAccountUid = null;
         _favoritesCacheRead = _favoritesCacheComplete = false;
+        _favoritesRefreshFailed = false;
         _favoritesSnapshotReady = false;
         _verifiedFavoritesGeneration = null;
         _favoritesMetadataSavedUtc = default;
@@ -223,12 +224,7 @@ public partial class MainWindow
             PersistFavoritesCache();
             _diagnostics.Timing("favorites_all_ms", clock.Elapsed.TotalMilliseconds);
             _diagnostics.Stage = _player.IsPlaying ? "playing" : "library_ready";
-            if (unconfirmed > 0)
-            {
-                _favoritesSnapshotReady = false;
-                _pendingAutoFavorites = null;
-                _diagnostics.LastErrorType = nameof(MusicApi.TrackMetadataException);
-            }
+            if (unconfirmed > 0) _diagnostics.LastErrorType = nameof(MusicApi.TrackMetadataException);
             if (_section == "favorites")
             {
                 var summary = $"Избранное обновлено · {complete.Length:N0} треков";
@@ -237,7 +233,9 @@ public partial class MainWindow
             }
             UpdateCount();
             if (_section == "favorites") PlaybackContextViewShown();
-            if (unconfirmed == 0) ScheduleAutoFavoritesDownloads();
+            // Membership and order are verified. An unresolved edition stays unavailable
+            // for audio and is retried on the next refresh, like an omitted track.
+            ScheduleAutoFavoritesDownloads();
 
             async Task<IReadOnlyList<TrackRow>> ReadMetadataAsync(LikedId[] batch, bool recovering = false)
             {
@@ -274,7 +272,14 @@ public partial class MainWindow
                 // Keep the confirmed favorite reference and let the missing-metadata path
                 // reuse any trusted description.
                 rejectedMetadata.Add(reference.RequestId);
-                return new TrackRow { Id = reference.Id, RequestId = reference.RequestId, HasTrackMetadata = false };
+                var placeholder = new TrackRow { Id = reference.Id, RequestId = reference.RequestId, HasTrackMetadata = false };
+                // Repeated rejection of the same empty row must not reset a large view
+                // or enqueue a second scan. Never carry over another album's metadata.
+                if (metadata.TryGetValue(reference.RequestId, out var prior) && prior.Title == placeholder.Title
+                    && prior is { HasTrackMetadata: false, Available: false, AlbumId: null, Album.Length: 0,
+                        Artist.Length: 0, Artists.Count: 0, PrimaryArtistName: null, DurationMs: 0, CoverUri: null })
+                    return prior;
+                return placeholder;
             }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested || !Current()) { }
@@ -283,12 +288,14 @@ public partial class MainWindow
             if (Current())
             {
                 _diagnostics.Stage = "library_partial_or_error";
+                _favoritesRefreshFailed = true;
                 if (!_favoritesCacheComplete)
                 {
                     _favoritesCache.Clear();
                     _diagnostics.LoadedTracks = 0;
                     if (_section == "favorites") ShowRows([]);
                 }
+                else if (_section == "favorites") UpdateCount();
                 if (_section == "favorites") ShowError(error, _favoritesCache.Count > 0 ? "Сохранённый список доступен. " : "");
                 else _diagnostics.LastErrorType = error.GetType().Name;
             }
@@ -360,6 +367,7 @@ public partial class MainWindow
 
     private void PublishFavoritesSnapshot(TrackRow[] rows)
     {
+        _favoritesRefreshFailed = false;
         foreach (var row in rows) row.IsPlaying = _player.HasSource && _current?.RequestId == row.RequestId;
         _favoritesCache.Clear();
         _favoritesCache.AddRange(rows);

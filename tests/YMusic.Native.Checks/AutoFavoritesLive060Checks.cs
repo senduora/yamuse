@@ -11,6 +11,199 @@ internal static partial class Program
 {
     private static async Task CheckAutoFavoritesLive060()
     {
+        await Run("FavoritesSync: an unchanged refresh shares the active batch but a new like still follows it", async () =>
+        {
+            using var f = new Af060Fixture("sync-in-progress", "101") { ConflictingMetadataRequestId = "109:91" };
+            f.AddServerFavorite("101");
+            f.AddServerFavorite("109");
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            await f.MediaEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var active = SaField<Task>(f.Window, "_downloadTask");
+            var disputed = SaField<List<TrackRow>>(f.Window, "_favoritesCache").Single(row => !row.HasTrackMetadata);
+            await f.Window.RefreshLibraryAsync();
+            Assert(ReferenceEquals(active, SaField<Task>(f.Window, "_downloadTask"))
+                && SaField<List<TrackRow>>(f.Window, "_favoritesCache").Contains(disputed)
+                && SaField<PlaylistDetails?>(f.Window, "_pendingAutoFavorites") is null,
+                "opening the same collection scheduled another full scan behind the current download");
+            f.AddServerFavorite("102");
+            await f.Window.RefreshLibraryAsync();
+            f.MediaReleased.TrySetResult();
+            await Af061DownloadsIdle(f);
+            Assert(f.Downloads.GetValueOrDefault("101") == 1 && f.Downloads.GetValueOrDefault("102") == 1
+                && !f.Resolves.ContainsKey("109") && f.Library.GetPlaylists().Single().Tracks.Count == 3,
+                "sharing the unchanged refresh suppressed a later addition or repeated a finished transfer");
+        });
+        await Run("FavoritesSync: large collection tops up new server likes before hashing saved copies", async () =>
+        {
+            const int cached = 3900;
+            using var f = new Af060Fixture("sync-large") { ConflictingMetadataRequestId = "1200:91" };
+            UlSet(f.Window, "_concurrentDownloads", 1);
+            var store = new DownloadQueueStore(Path.Combine(f.DirectoryPath, "diagnostics"));
+            UlSet(f.Window, "_downloadQueueStore", store);
+            var seed = Enumerable.Range(1000, cached).Select(i => Af060Row(i.ToString())).ToArray();
+            foreach (var row in seed) f.AddServerFavorite(row.Id);
+            foreach (var row in seed.Skip(201).Take(24)) f.OtherAlbum.Add(row.RequestId);
+            Directory.CreateDirectory(f.Library.DirectoryPath);
+            var bytes = new byte[32];
+            File.WriteAllBytes(Path.Combine(f.Library.DirectoryPath, "cached.flac"), bytes);
+            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            var items = seed.Select(row => new OfflineItem(row.Id, row.RequestId, row.Title, row.Artist, row.Album,
+                row.DurationMs, "cached.flac", "flac", 0, bytes.Length, hash, DateTimeOffset.UtcNow));
+            File.WriteAllText(Path.Combine(f.Library.DirectoryPath, "library.index.json"), JsonSerializer.Serialize(items));
+            f.AddServerFavorite("5001");
+            var checkedBeforeTransfer = 0;
+            var checkedTotal = 0;
+            f.Library.BeforeVerifySavedAudioForChecks = path =>
+            {
+                if (Path.GetFileName(path) != "cached.flac") return;
+                Interlocked.Increment(ref checkedTotal);
+                if (!f.Downloads.ContainsKey("5001")) Interlocked.Increment(ref checkedBeforeTransfer);
+            };
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Downloads.Count == 1 && f.Downloads.GetValueOrDefault("5001") == 1 && f.Resolves.Count == 1
+                && f.Queue.Entries.Count == cached + 1 && f.Queue.Entries.All(entry => entry.State == DownloadEntryState.Completed)
+                && SaField<List<TrackRow>>(f.Window, "_favoritesCache").Count(row => !row.HasTrackMetadata) == 25,
+                "a rejected page disabled top-up, lost cached audio or accepted the wrong editions");
+            Assert(checkedTotal > 0 && checkedBeforeTransfer == 0,
+                $"the new favorite waited behind {checkedBeforeTransfer} checks of cached batches out of {checkedTotal}");
+            var requests = f.MetadataBatches.Count;
+            UlSet(f.Window, "_concurrentDownloads", 10);
+            var checkedBeforeSecondTransfer = 0;
+            f.Library.BeforeVerifySavedAudioForChecks = path =>
+            {
+                if (Path.GetFileName(path) == "cached.flac" && !f.Downloads.ContainsKey("5002"))
+                    Interlocked.Increment(ref checkedBeforeSecondTransfer);
+            };
+            f.AddServerFavorite("5002");
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            var checkpoint = store.Load("12345")!;
+            Assert(checkedBeforeSecondTransfer == 0 && f.MetadataBatches.Skip(requests).First().Length == 26
+                && f.Downloads.Values.Sum() == 2 && f.Downloads.GetValueOrDefault("5002") == 1
+                && checkpoint.Playlist!.TrackIds.SequenceEqual(seed.Select(row => row.Id).Concat(["5001", "5002"]))
+                && checkpoint.Entries.All(entry => entry.State == DownloadEntryState.Completed),
+                "warm refresh fetched unrelated metadata, changed the playlist order or downloaded existing music");
+        });
+        await Run("FavoritesSync: new likes precede completed history while a failed download waits for Retry", async () =>
+        {
+            using var f = new Af060Fixture("sync-history-order") { FailMediaTrack = "900" };
+            await f.StartManual(Af060Row("101"), Af060Row("900"));
+            var checkedBeforeTransfer = 0;
+            var checkedTotal = 0;
+            f.Library.BeforeVerifySavedAudioForChecks = _ =>
+            {
+                Interlocked.Increment(ref checkedTotal);
+                if (!f.Downloads.ContainsKey("102")) Interlocked.Increment(ref checkedBeforeTransfer);
+            };
+            f.AddServerFavorite("101");
+            f.AddServerFavorite("102");
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(checkedBeforeTransfer == 0 && checkedTotal > 0 && f.Downloads.GetValueOrDefault("101") == 1
+                && f.Downloads.GetValueOrDefault("102") == 1 && f.Downloads.GetValueOrDefault("900") == 1 && f.Queue.CanRetry,
+                "history verification blocked a new like or the previous failure was retried");
+        });
+        await Run("FavoritesSync: fully rejected metadata cannot replace a good cache or start automatic work", async () =>
+        {
+            using var f = new Af060Fixture("sync-fully-rejected") { ConflictingMetadataRequestId = "102:91" };
+            f.AddServerFavorite("102");
+            var cache = new FavoritesCacheStore(f.DirectoryPath);
+            await cache.SaveInBackgroundAsync(FavoritesCacheStore.Capture("12345", [Af060Row("101")], DateTimeOffset.UtcNow));
+            UlSet(f.Window, "_favoritesStore", cache);
+            UlSet(f.Window, "_favoritesCacheRead", false);
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            Assert(SaField<Diagnostics>(f.Window, "_diagnostics").Stage == "library_partial_or_error"
+                && !SaField<bool>(f.Window, "_favoritesSnapshotReady") && f.Queue.Entries.Count == 0 && f.Resolves.IsEmpty
+                && SaField<List<TrackRow>>(f.Window, "_favoritesCache").Single().Id == "101"
+                && cache.Load("12345")!.Tracks.Single().Id == "101",
+                "a wholly invalid response admitted audio or displaced the last verified snapshot");
+        });
+        await Run("FavoritesSync: disabled auto keeps partial refresh manual and never requests disputed audio", async () =>
+        {
+            using var f = new Af060Fixture("sync-manual") { ConflictingMetadataRequestId = "102:91" };
+            Control<CheckBox>(f.Window, "AutoFavoritesCheckBox").IsChecked = false;
+            f.AddServerFavorite("101");
+            f.AddServerFavorite("102");
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            Assert(f.Queue.Entries.Count == 0 && f.Resolves.IsEmpty && Control<Button>(f.Window, "DownloadPlaylistButton").IsEnabled,
+                "partial refresh ignored disabled auto or blocked manual download");
+            await Call(f.Window, "DownloadPlaylistAsync");
+            Assert(f.Library.Read().Single().Id == "101" && !f.Resolves.ContainsKey("102"),
+                "manual top-up downloaded disputed audio or lost the confirmed track");
+        });
+        await Run("FavoritesSync: a persistent metadata conflict cannot block new server likes or manual download", async () =>
+        {
+            using var f = new Af060Fixture("sync-conflict") { ConflictingMetadataRequestId = "102:91" };
+            f.AddServerFavorite("101");
+            f.AddServerFavorite("102");
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            Assert(SaField<bool>(f.Window, "_favoritesSnapshotReady"), "a single rejected track disabled the entire collection");
+            await Af061DownloadsIdle(f);
+            Assert(Control<Button>(f.Window, "DownloadPlaylistButton").IsEnabled
+                && f.Downloads.GetValueOrDefault("101") == 1 && !f.Resolves.ContainsKey("102")
+                && f.Library.GetPlaylists().Single().Tracks.Select(row => row.Id).SequenceEqual(["101", "102"]),
+                "confirmed favorite or playlist membership lost, or rejected audio requested");
+
+            f.AddServerFavorite("103");
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Downloads.GetValueOrDefault("103") == 1 && f.Downloads.GetValueOrDefault("101") == 1
+                && !f.Resolves.ContainsKey("102") && f.Queue.Entries.Single(entry => entry.Track.Id == "102").State == DownloadEntryState.Unavailable,
+                "a recurring conflict blocked the new favorite, resolved untrusted audio or restarted a saved track");
+            f.ConflictingMetadataRequestId = null;
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Library.Read().Count == 3 && f.Downloads.Values.Sum() == 3 && f.Downloads.GetValueOrDefault("102") == 1,
+                "the recovered track was missed or a saved track downloaded twice");
+        });
+        await Run("FavoritesSync: a waiting automatic entry permits new favorites and remains recoverable", async () =>
+        {
+            using var f = new Af060Fixture("sync-waiting") { OmittedMetadataRequestId = "102:91" };
+            var saved = new DownloadQueueState();
+            saved.Replace([Af060Row("101"), Af060Row("102")], "Автоскачивание", favoritesBatch: true);
+            var store = new DownloadQueueStore(Path.Combine(f.DirectoryPath, "diagnostics"));
+            store.Save(DownloadQueueStore.Capture("12345", saved, AudioQuality.Excellent, true, null));
+            UlSet(f.Window, "_downloadQueueStore", store);
+            await Call(f.Window, "RestoreDownloadQueueAsync", "12345");
+            foreach (var id in new[] { "101", "102", "103" }) f.AddServerFavorite(id);
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Downloads.GetValueOrDefault("101") == 1 && f.Downloads.GetValueOrDefault("103") == 1
+                && !f.Resolves.ContainsKey("102") && f.Queue.Entries.Single(entry => entry.Track.Id == "102").ResumeAutomaticallyOnStartup
+                && store.Load("12345")!.Entries.Single(entry => entry.Track.Id == "102").State == DownloadEntryState.Queued,
+                "an interrupted automatic download blocked a new server like or lost its checkpoint");
+            f.OmittedMetadataRequestId = null;
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Library.Read().Count == 3 && f.Downloads.Values.Sum() == 3 && !f.Queue.HasPaused,
+                "automatic work stayed on pause after its metadata recovered");
+        });
+        await Run("FavoritesSync: an absent completed automatic copy cannot turn into a user pause on restore", async () =>
+        {
+            using var f = new Af060Fixture("sync-missing-completed");
+            var saved = new DownloadQueueState();
+            saved.Replace([Af060Row("101")], "Автоскачивание", favoritesBatch: true);
+            saved.Entries.Single().Complete(100);
+            var store = new DownloadQueueStore(Path.Combine(f.DirectoryPath, "diagnostics"));
+            store.Save(DownloadQueueStore.Capture("12345", saved, AudioQuality.Excellent, true, null));
+            UlSet(f.Window, "_downloadQueueStore", store);
+            await Call(f.Window, "RestoreDownloadQueueAsync", "12345");
+            f.AddServerFavorite("101");
+            f.AddServerFavorite("102");
+            f.RefreshReleased.TrySetResult();
+            await f.Window.RefreshLibraryAsync();
+            await Af061DownloadsIdle(f);
+            Assert(f.Downloads.GetValueOrDefault("101") == 1 && f.Downloads.GetValueOrDefault("102") == 1 && !f.Queue.HasPaused,
+                "a missing file in automatic history paused all current favorites");
+        });
         await CheckSingleRemovalAuto061();
         await Run("AutoFavoritesReenable061: confirmed clear then enabling the checkbox downloads the ready collection without manual action", async () =>
         {
@@ -1620,6 +1813,9 @@ internal static partial class Program
         internal string? HeldUnlikeFailure;
         internal string? HeldFollowUpMedia;
         internal string? OmittedMetadataRequestId;
+        internal string? ConflictingMetadataRequestId;
+        internal HashSet<string> OtherAlbum { get; } = new(StringComparer.Ordinal);
+        internal ConcurrentQueue<string[]> MetadataBatches { get; } = new();
         private readonly HashSet<string> _liked = new(StringComparer.Ordinal);
         private int _readback;
 
@@ -1663,9 +1859,12 @@ internal static partial class Program
                         await Task.Delay(Timeout.InfiniteTimeSpan, token);
                     }
                     var fields = Af060Form(await request.Content!.ReadAsStringAsync(token));
-                    return Json(JsonSerializer.Serialize(new { result = fields["track-ids"].Split(',')
+                    var keys = fields["track-ids"].Split(',');
+                    MetadataBatches.Enqueue(keys);
+                    if (keys.Contains(ConflictingMetadataRequestId)) return Json("""{"result":[{"id":"99999","available":true}]}""");
+                    return Json(JsonSerializer.Serialize(new { result = keys
                         .Where(key => key != OmittedMetadataRequestId).Select(key => new { id = key.Split(':')[0],
-                        title = "Тестовый трек", available = true, durationMs = Af060TrackSeconds * 1000, albums = new[] { new { id = "91", title = "Альбом" } } }).ToArray() }));
+                        title = "Тестовый трек", available = true, durationMs = Af060TrackSeconds * 1000, albums = new[] { new { id = OtherAlbum.Contains(key) ? "92" : "91", title = "Альбом" } } }).ToArray() }));
                 }
                 if (path == "/get-file-info")
                 {

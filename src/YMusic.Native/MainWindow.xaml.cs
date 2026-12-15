@@ -1089,11 +1089,20 @@ public partial class MainWindow : Window
     private void UpdateCount()
     {
         var visible = _query.Length == 0 ? _tracks.Count : _view.Cast<object>().Count();
-        var total = _section == "favorites" ? _diagnostics.TotalTracks : _tracks.Count;
+        // Only a cold load appends rows from the incoming collection. During
+        // revalidation the visible rows still belong to the previous snapshot.
+        var loadingFavorites = _section == "favorites" && _libraryCts is not null
+            && !_favoritesCacheComplete && !_favoritesRefreshFailed;
+        var total = loadingFavorites ? Math.Max(_tracks.Count, _diagnostics.TotalTracks) : _tracks.Count;
         CountText.Text = _session is not null || _demo || _section == "offline" ? (_query.Length > 0 ? $"Найдено {visible:N0} · загружено {_tracks.Count:N0} из {total:N0}" : $"{_tracks.Count:N0} из {total:N0} треков") : "Любимые треки из вашего аккаунта";
         EmptyState.Visibility = visible > 0 || _section == "download-center" ? Visibility.Collapsed : Visibility.Visible;
         EmptyTitle.Text = _query.Length > 0 ? "Ничего не найдено" : _section == "offline" ? "Пока ничего не скачано" : _section == "wave" ? "Запускаем Мою волну" : _session is not null ? "В избранном пока нет треков" : "Здесь появится избранное";
         EmptyDescription.Text = _query.Length > 0 ? "Попробуйте другое название или исполнителя" : _section == "offline" ? "Выберите трек и нажмите «Скачать»" : _session is not null ? "Если коллекция ещё загружается, подождите немного" : "Войдите в Яндекс, чтобы загрузить любимые треки";
+        if (_section == "favorites" && _query.Length == 0 && visible == 0 && _favoritesRefreshFailed)
+        {
+            EmptyTitle.Text = "Не удалось загрузить избранное";
+            EmptyDescription.Text = "Нажмите «Обновить раздел», чтобы повторить попытку.";
+        }
         UpdateCatalogCount();
         // A selection or transport change does not change thousands of offline files.
         // Refresh this status when the list changes; downloads/removals also refresh it explicitly.

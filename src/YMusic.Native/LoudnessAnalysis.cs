@@ -594,6 +594,14 @@ internal static class LoudnessAnalysis
         private double _x1, _x2, _y1, _y2;
         public double Process(double value)
         {
+            // With a silent input the feedback can otherwise stay subnormal
+            // indefinitely and stall the next track behind the analysis gate.
+            // This threshold is far below the smallest nonzero float input.
+            if (value == 0 && _x1 == 0 && _x2 == 0 && Math.Abs(_y1) + Math.Abs(_y2) < 1e-100)
+            {
+                _y1 = _y2 = 0;
+                return 0;
+            }
             var output = b0 * value + b1 * _x1 + b2 * _x2 - a1 * _y1 - a2 * _y2;
             _x2 = _x1; _x1 = value; _y2 = _y1; _y1 = output;
             return output;

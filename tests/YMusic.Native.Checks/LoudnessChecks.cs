@@ -54,6 +54,30 @@ internal static partial class Program
             Assert(silence is null && shortSource is null && LoudnessAnalysis.Gain(silence) == 1, "silence/insufficient blocks fabricated loudness or gain");
         });
 
+        await Run("Loudness: K weighting settles to zero after a tone on both silent channels", () =>
+        {
+            // Check the filter state, not a machine-dependent elapsed-time threshold.
+            const int rate = 48000;
+            const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var type = typeof(LoudnessAnalysis).GetNestedType("Meter", System.Reflection.BindingFlags.NonPublic)!;
+            var meter = Activator.CreateInstance(type, 2)!;
+            var add = type.GetMethod("Add")!.CreateDelegate<Func<float[], int, bool>>(meter);
+            var tone = new float[rate * 2];
+            for (var i = 0; i < rate; i++)
+                tone[2 * i] = tone[2 * i + 1] = (float)(.4 * Math.Sin(2 * Math.PI * 997 * i / rate));
+            var silence = new float[tone.Length];
+            Assert(add(tone, tone.Length), "tone rejected");
+            for (var i = 0; i < 6; i++) Assert(add(silence, silence.Length), "silence rejected");
+            foreach (var stage in new[] { "_shelf", "_highpass" })
+            foreach (var filter in (Array)type.GetField(stage, fields)!.GetValue(meter)!)
+            foreach (var name in new[] { "_y1", "_y2" })
+                Assert((double)filter.GetType().GetField(name, fields)!.GetValue(filter)! == 0,
+                    "digital silence kept a residual in " + stage);
+            Assert(add(tone, tone.Length) && type.GetMethod("Result")!.Invoke(meter, null) is LoudnessResult { Peak: > .39 and < .41 },
+                "silence disturbed the measured tone");
+            return Task.CompletedTask;
+        });
+
         await Run("Loudness: generated MP3, M4A and FLAC decode through Windows codecs without external media", async () =>
         {
             var directory = LoudnessDirectory("codecs");

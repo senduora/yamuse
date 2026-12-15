@@ -23,6 +23,7 @@ internal static partial class Program
         await Run("FavoritesCache: composite album changes and reordered IDs fetch only missing metadata", FcChangedIds);
         await Run("FavoritesCache: stale and explicit refresh keep the old view until replacement metadata arrives", FcRevalidation);
         await Run("FavoritesCache: failed ID and metadata refresh preserve the complete visible and persisted snapshot", FcFailures);
+        await Run("FavoritesCache: failed refresh stops the loading indicator and a retry clears the error", FcRefreshStatus);
         await Run("FavoritesCache: reopening retries an unavailable cache but skips a previously invalid file", FcCacheReadRecovery);
         await Run("FavoritesCache: failed refresh keeps deferred downloads until verified IDs change", FcDeferredDownloads);
         await Run("FavoritesCache: superseded refresh signout and late account cache reads cannot restore obsolete rows", FcRaces);
@@ -274,6 +275,40 @@ internal static partial class Program
             Assert(f.Http.MetadataBatches.Count == 1 && f.Source.All(row => row.Title.Contains("Live", StringComparison.Ordinal))
                 && f.Store.Load(f.Uid)!.SavedUtc > DateTimeOffset.UtcNow.AddMinutes(-5), "required metadata refresh did not replace and persist fresh metadata");
             f.Facts(new { mode, rows = f.Source.Count, metadataRequests = f.Http.MetadataBatches.Count, oldViewRetainedWhileHeld = true });
+        }
+    }
+
+    private static async Task FcRefreshStatus()
+    {
+        foreach (var cached in new[] { 0, 8 })
+        {
+            using var f = await FcFixture.Create("refresh-status-" + cached, cached);
+            f.Http.Likes = [FcLiked(FcRow(42))];
+            f.Http.FailMetadata = true;
+            var status = Control<TextBlock>(f.Window, "PlaylistDownloadText");
+            var download = Control<Button>(f.Window, "DownloadPlaylistButton");
+            var refresh = Control<Button>(f.Window, "RefreshButton");
+            var title = Control<TextBlock>(f.Window, "EmptyTitle");
+            await FcComplete(f.Window.RefreshLibraryAsync());
+            await f.Saved();
+            Assert(f.Source.Count == cached && !download.IsEnabled && refresh.IsEnabled
+                && !status.Text.Contains("Обновляем", StringComparison.Ordinal) && status.Text.Contains("Обновить раздел", StringComparison.Ordinal)
+                && (cached == 0 ? title.Text.Contains("Не удалось", StringComparison.Ordinal)
+                    : !Control<TextBlock>(f.Window, "CountText").Text.Contains("8 из 1", StringComparison.Ordinal)),
+                "failed refresh still showed loading, an empty collection or a stale count from a different snapshot");
+            f.Http.FailMetadata = false;
+            var gate = f.Http.HoldMetadata();
+            var retry = f.Window.RefreshLibraryAsync();
+            await FcEntered(gate);
+            Assert(!refresh.IsEnabled && status.Text.Contains("Обновляем", StringComparison.Ordinal)
+                && !title.Text.Contains("Не удалось", StringComparison.Ordinal), "the retry retained an obsolete error");
+            Assert(Control<TextBlock>(f.Window, "CountText").Text.StartsWith(cached == 0 ? "0 из 1 " : "8 из 8 ", StringComparison.Ordinal),
+                "the retry compared a visible cache with a different incoming collection");
+            gate.Release.TrySetResult();
+            await FcComplete(retry);
+            await f.Saved();
+            Assert(refresh.IsEnabled && download.IsEnabled && f.Source.Single().Id == "fc-42"
+                && !status.Text.Contains("Обновить раздел", StringComparison.Ordinal), "retry did not restore the active collection");
         }
     }
 
@@ -622,7 +657,9 @@ internal static partial class Program
             && row.Title == prior.Title && row.Artist == prior.Artist && row.AlbumId == prior.AlbumId && row.DurationMs == prior.DurationMs
             && !row.Available && !row.HasTrackMetadata && savedRow.Title == prior.Title && !savedRow.Available && savedRow.MissingMetadata,
             "the isolated conflict replaced confirmed membership or discarded safe cached metadata");
-        Assert(!SaField<bool>(f.Window, "_favoritesSnapshotReady"), "an unresolved conflict admitted automatic favorites downloads");
+        Assert(SaField<bool>(f.Window, "_favoritesSnapshotReady")
+            && SaField<Diagnostics>(f.Window, "_diagnostics").LastErrorType == nameof(MusicApi.TrackMetadataException),
+            "an isolated metadata conflict blocked the verified list or lost its diagnostic");
 
         var requestsBeforeRetry = f.Http.MetadataBatches.Count;
         var uid = f.Uid;
