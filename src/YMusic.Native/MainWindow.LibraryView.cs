@@ -15,7 +15,9 @@ public partial class MainWindow
     private DispatcherTimer? _queueOfflineRootTimer;
     private UninstallFileIdentity? _queueOfflineRootIdentity;
     internal Func<bool>? QueueOfflineRootIdentityUnavailableForChecks { get; set; }
-    private int _offlineViewEpoch;
+    private int _offlineViewEpoch, _offlineSaveRevision;
+    private (int Epoch, int SaveRevision, OfflineCopyChecks? Checks) OfflineMarksVersion
+        => (_offlineViewEpoch, _offlineSaveRevision, CurrentOfflineDownloadChecks);
     private PlaylistStatusSnapshot? _playlistStatusCache, _playlistStatusPending;
     private sealed record OfflineMark(TrackRow Track, string? Path, string? Quality, bool HasQueueVariant = false);
     private sealed record PlaylistStatusSnapshot(string Owner, string Kind, int Revision, TrackRow[] Tracks, int Epoch,
@@ -173,21 +175,16 @@ public partial class MainWindow
 
     private OfflineMark[] ReadOfflineMarks(IReadOnlyList<TrackRow> tracks, CancellationToken token, OfflineCopyChecks? checks)
     {
+        token.ThrowIfCancellationRequested();
+        if (tracks.Count == 0) return [];
+        var lookup = _offline.CapturePlaybackMarks(tracks.All(row => row.IsOfflineLibraryRow), checks);
         var marks = new OfflineMark[tracks.Count];
         for (var i = 0; i < tracks.Count; i++)
         {
             token.ThrowIfCancellationRequested();
             var track = tracks[i];
-            if (track.IsOfflineLibraryRow)
-            {
-                var file = ApplyOfflineCopyCheck(track, _offline.ResolvePlaybackSource(track, requireExactOfflineVariant: true), checks, allowAlternate: false);
-                marks[i] = new(track, file?.Path, file?.Quality,
-                    file is null && _offline.ResolvePlaybackSource(track) is { Bytes: not null });
-                continue;
-            }
-            var candidate = _offline.FindCatalogPlaybackMark(track);
-            var source = ApplyOfflineCopyCheck(track, candidate, checks, allowAlternate: true);
-            marks[i] = new(track, source?.Path, source?.Quality, source is null && !track.Available && candidate is { Bytes: not null });
+            var (source, hasQueueVariant) = lookup(track);
+            marks[i] = new(track, source?.Path, source?.Quality, hasQueueVariant);
         }
         return marks;
     }
@@ -213,17 +210,22 @@ public partial class MainWindow
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, _accountCts.Token);
         _offlineMarksCts = cts;
         var epoch = _offlineViewEpoch; var account = _accountGeneration;
-        var checks = CurrentOfflineDownloadChecks;
         _offlineMarksTask = RunAsync();
         async Task RunAsync()
         {
             try
             {
-                var marks = await Task.Run(() => ReadOfflineMarks(tracks, cts.Token, checks), cts.Token);
-                if (_closed || cts.IsCancellationRequested || epoch != _offlineViewEpoch || account != _accountGeneration || _offlineMaintenance) return;
-                if (!ReferenceEquals(checks, CurrentOfflineDownloadChecks)) { QueueOfflineMarks(tracks); return; }
-                ApplyOfflineMarks(marks);
-                UpdateControls();
+                while (true)
+                {
+                    var version = OfflineMarksVersion;
+                    var marks = await Task.Run(() => ReadOfflineMarks(tracks, cts.Token, version.Checks), cts.Token);
+                    if (_closed || cts.IsCancellationRequested || epoch != _offlineViewEpoch || account != _accountGeneration || _offlineMaintenance) return;
+                    // A transfer can publish a newer badge while this scan is still reading.
+                    if (version != OfflineMarksVersion) continue;
+                    ApplyOfflineMarks(marks);
+                    UpdateControls();
+                    return;
+                }
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException)

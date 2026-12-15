@@ -85,8 +85,8 @@ internal sealed partial class OfflineLibrary : IDisposable
     }
     public IReadOnlyList<OfflineItem> Read() => IsAvailable ? LoadLibrary().Items : [];
 
-    // No API requests and no media hashing: first load parses the index, subsequent
-    // lookups validate only index timestamp/length and candidate media existence/length.
+    // Each lookup validates the index content and checks candidate file metadata.
+    // Batch callers can share an index snapshot. Audio verification is separate.
     public OfflineItem? Find(TrackRow track)
     {
         ArgumentNullException.ThrowIfNull(track);
@@ -287,10 +287,29 @@ internal sealed partial class OfflineLibrary : IDisposable
         token.ThrowIfCancellationRequested();
         var snapshot = GetPlaylists().FirstOrDefault(p => p.Owner == owner && p.Kind == kind);
         if (snapshot is null) return new(currentTracks?.Count ?? 0, 0, false, false, false);
-        var tracks = currentTracks is null ? snapshot.Tracks : currentTracks.Select(TrackMetadata).ToArray();
-        var changed = tracks.Count != snapshot.Tracks.Count
-            || !tracks.Zip(snapshot.Tracks).All(pair => SameTrackMetadata(pair.First, pair.Second));
+        return InspectSnapshot(snapshot, currentTracks, LoadLibrary(), token, verifiedCopies);
+    }
+
+    internal IEnumerable<(OfflinePlaylist Playlist, OfflinePlaylistStatus Status)> InspectSavedPlaylists(
+        CancellationToken token, OfflineCopyChecks? verifiedCopies)
+    {
+        token.ThrowIfCancellationRequested();
+        var playlists = GetPlaylists();
+        if (playlists.Count == 0) yield break;
         var library = LoadLibrary();
+        foreach (var playlist in playlists)
+        {
+            token.ThrowIfCancellationRequested();
+            yield return (playlist, InspectSnapshot(playlist, null, library, token, verifiedCopies));
+        }
+    }
+
+    private OfflinePlaylistStatus InspectSnapshot(OfflinePlaylist snapshot, IReadOnlyList<TrackRow>? currentTracks,
+        LibraryCache library, CancellationToken token, OfflineCopyChecks? verifiedCopies)
+    {
+        var tracks = currentTracks is null ? snapshot.Tracks : currentTracks.Select(TrackMetadata).ToArray();
+        var changed = currentTracks is not null && (tracks.Count != snapshot.Tracks.Count
+            || !tracks.Zip(snapshot.Tracks).All(pair => SameTrackMetadata(pair.First, pair.Second)));
         var downloaded = tracks.Count(t =>
         {
             token.ThrowIfCancellationRequested();
@@ -334,13 +353,21 @@ internal sealed partial class OfflineLibrary : IDisposable
             : FindPlaylistPlaybackItem(track, library);
 
     public IReadOnlyList<TrackRow> GetPlaylistTracks(string owner, string kind, OfflineCopyChecks? verifiedCopies = null)
+        => ReadSavedPlaylist(owner, kind, CancellationToken.None, verifiedCopies).Rows;
+
+    internal (string? Title, IReadOnlyList<TrackRow> Rows, OfflinePlaylistStatus Status) ReadSavedPlaylist(
+        string owner, string kind, CancellationToken token, OfflineCopyChecks? verifiedCopies)
     {
+        token.ThrowIfCancellationRequested();
         var snapshot = GetPlaylists().FirstOrDefault(p => p.Owner == owner && p.Kind == kind);
-        if (snapshot is null) return [];
+        if (snapshot is null) return (null, [], new(0, 0, false, false, false));
         var library = LoadLibrary();
-        return snapshot.Tracks.Select((track, index) =>
+        var downloaded = 0;
+        var rows = snapshot.Tracks.Select((track, index) =>
         {
+            token.ThrowIfCancellationRequested();
             var local = FindProjectedPlaylistItem(ToRow(track), library, verifiedCopies);
+            if (local is not null) downloaded++;
             var path = local is null ? null : ResolvePath(local.FileName);
             var quality = local is null ? null : QualityLabel(local);
             return new TrackRow
@@ -355,6 +382,8 @@ internal sealed partial class OfflineLibrary : IDisposable
                 DownloadedPath = path, DownloadedQuality = quality
             };
         }).ToArray();
+        // The header and rows must describe the same copies even if a save finishes during navigation.
+        return (snapshot.Title, rows, new(rows.Length, downloaded, rows.Length > 0 && rows.Length == downloaded, false, true));
     }
 
     public async Task<OfflineItem> SaveAsync(TrackRow track, AudioDescriptor audio, CancellationToken cancellationToken,
@@ -380,6 +409,7 @@ internal sealed partial class OfflineLibrary : IDisposable
         bool IsSameVariant(OfflineItem item) => item.Id == track.Id && item.Codec == audio.Codec && item.Bitrate == audio.Bitrate;
         BufferedAudioFile? buffered = null;
         var holdsWriteLock = false;
+        var committed = false;
         try
         {
             long generation;
@@ -444,7 +474,6 @@ internal sealed partial class OfflineLibrary : IDisposable
             // exists. A process exit during a long copy then closes it safely.
             UninstallPathGuard.SetDeleteDisposition(stage, delete: true);
             await using var output = new FileStream(stage, FileAccess.ReadWrite, 65536, isAsync: true);
-            var committed = false;
             FileStream? journal = null;
             string? unidentifiedDestination = null;
             try
@@ -537,7 +566,13 @@ internal sealed partial class OfflineLibrary : IDisposable
             {
                 SetStorageMutationActive(false);
                 _writeLock.Release();
-                _ = ScheduleRecoveryIfNeeded();
+                var recovery = ScheduleRecoveryIfNeeded();
+                // The caller reads download marks as soon as a save returns. Let
+                // deferred retirement of the previous index finish first. Faults
+                // remain on the shared recovery task and still block unsafe reads;
+                // they cannot undo the committed audio or replace a save error.
+                if (committed && !recovery.IsCompleted)
+                    await recovery.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
             buffered?.Dispose();
         }
@@ -877,10 +912,13 @@ internal sealed partial class OfflineLibrary : IDisposable
         catch (Win32Exception error) { throw new IOException("Не удалось открыть папку офлайн-библиотеки.", error); }
     }
     private static MusicException DownloadInvalidated() => new("Состав офлайн-библиотеки изменился во время загрузки. Загрузка остановлена; повторите её при необходимости.");
+    private static readonly SearchValues<char> InvalidFileNameChars = SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static bool InvalidFileNameCharacter(char c) => char.IsControl(c) || InvalidFileNameChars.Contains(c);
+
     internal string ResolvePath(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName) || fileName != Path.GetFileName(fileName) || fileName.Contains(':')
-            || fileName.Any(c => char.IsControl(c) || Path.GetInvalidFileNameChars().Contains(c))
+            || fileName.Any(InvalidFileNameCharacter)
             || fileName.EndsWith('.') || fileName.EndsWith(' ')
             || fileName.Equals("library.index.json", StringComparison.OrdinalIgnoreCase) || fileName.Equals("playlists.index.json", StringComparison.OrdinalIgnoreCase))
             throw new MusicException("Некорректный путь в индексе офлайн-библиотеки.");
@@ -1286,9 +1324,10 @@ internal sealed partial class OfflineLibrary : IDisposable
     private sealed record PlaylistCache(IndexStamp Stamp, IReadOnlyList<OfflinePlaylist> Items);
     private static string SafeName(string value)
     {
-        var invalid = Path.GetInvalidFileNameChars();
-        var result = new string(value.Where(c => !invalid.Contains(c) && !char.IsControl(c)).ToArray()).Trim().TrimEnd('.');
-        if (result.Length > 90) result = result[..90].TrimEnd();
+        var result = new string(value.Where(c => !InvalidFileNameCharacter(c)).ToArray()).Trim().TrimEnd('.');
+        const int maxLength = 90;
+        if (result.Length > maxLength)
+            result = result[..(char.IsHighSurrogate(result[maxLength - 1]) ? maxLength - 1 : maxLength)].TrimEnd();
         return result.Length > 0 ? result : "Трек";
     }
     public void Dispose() => _downloader.Dispose();

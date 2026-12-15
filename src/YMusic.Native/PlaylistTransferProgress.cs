@@ -12,7 +12,7 @@ internal sealed record PlaylistTransferProgress(int Total, int Completed, int Fa
         foreach (var entry in source)
         {
             if (entry.SkipFavoritesDownload || entry.State == DownloadEntryState.Removed) continue;
-            total++; bytes += entry.Bytes;
+            total++; bytes = entry.AddBytesTo(bytes);
             if (entry.State == DownloadEntryState.Completed) completed++;
             if (entry.State == DownloadEntryState.Failed) failed++;
             if (entry.State == DownloadEntryState.Unavailable) unavailable++;

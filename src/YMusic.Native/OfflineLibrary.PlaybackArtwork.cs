@@ -11,11 +11,11 @@ internal sealed partial class OfflineLibrary
         return album == selectedAlbum ? ArtworkUri.Metadata(selected.CoverUri) : null;
     }
 
-    internal string? FindPlaybackArtwork(string trackId, string? albumId, OfflineItem? selectedAudio)
+    private string? FindPlaybackArtwork(string trackId, string? albumId, OfflineItem? selectedAudio, LibraryCache library)
     {
         if (selectedAudio is not null && selectedAudio.Id == trackId && MatchesAlbum(selectedAudio)
             && ArtworkUri.Metadata(selectedAudio.CoverUri) is { } selectedCover) return selectedCover;
-        if (!IsAvailable || albumId is null || !LoadLibrary().ById.TryGetValue(trackId, out var variants)) return null;
+        if (albumId is null || !library.ById.TryGetValue(trackId, out var variants)) return null;
 
         foreach (var variant in variants)
         {

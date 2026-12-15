@@ -127,6 +127,7 @@ public partial class MainWindow
             ApplyVerifiedFavoriteIds(ids);
             _diagnostics.TotalTracks = ids.Count;
             var hasSnapshot = _favoritesCacheComplete;
+            var initialMarks = OfflineMarksVersion;
             var reuse = !refreshMetadata && _favoritesMetadataSavedUtc > DateTimeOffset.UtcNow - FavoritesMetadataLifetime
                 && _favoritesMetadataSavedUtc <= DateTimeOffset.UtcNow.AddMinutes(5);
             var metadata = hasSnapshot ? _favoritesCache.GroupBy(row => row.RequestId, StringComparer.Ordinal)
@@ -167,15 +168,14 @@ public partial class MainWindow
                         page[i] = FavoriteNumber(cached, number, available: false, hasTrackMetadata: false);
                     else page[i] = FavoriteNumber(row, number);
                 }
-                var epoch = _offlineViewEpoch;
-                var checks = CurrentOfflineDownloadChecks;
+                var markVersion = OfflineMarksVersion;
                 OfflineMark[]? marks = null;
                 try
                 {
                     marks = await Task.Run(async () =>
                     {
                         if (FavoritesBeforeOfflineRead is { } before) await before(cts.Token).ConfigureAwait(false);
-                        return ReadOfflineMarks(page, cts.Token, checks);
+                        return ReadOfflineMarks(page, cts.Token, markVersion.Checks);
                     }, cts.Token);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException)
@@ -186,8 +186,7 @@ public partial class MainWindow
                     _diagnostics.LastErrorType = "FavoritesOfflineMarks:" + error.GetType().Name;
                 }
                 Guard();
-                if (marks is not null && epoch == _offlineViewEpoch && !_offlineMaintenance
-                    && ReferenceEquals(checks, CurrentOfflineDownloadChecks)) ApplyOfflineMarks(marks);
+                if (marks is not null && markVersion == OfflineMarksVersion && !_offlineMaintenance) ApplyOfflineMarks(marks);
                 ApplyTrackLikeStates(page);
                 for (var i = 0; i < page.Length; i++) ordered[positions[i]] = page[i];
                 if (!hasSnapshot)
@@ -220,7 +219,9 @@ public partial class MainWindow
             var unconfirmed = complete.Count(row => !row.HasTrackMetadata && rejectedMetadata.Contains(row.RequestId));
             if (unconfirmed > 0 && !complete.Any(row => row.HasTrackMetadata)) throw new MusicApi.TrackMetadataException();
             if (!reuse || metadata.Count == 0) _favoritesMetadataSavedUtc = DateTimeOffset.UtcNow;
-            PublishFavoritesSnapshot(complete);
+            // A cold page can miss the completion refresh while its rows have
+            // not yet been appended. Revalidate once the whole view is present.
+            PublishFavoritesSnapshot(complete, recheckMarks: !hasSnapshot && initialMarks != OfflineMarksVersion);
             PersistFavoritesCache();
             _diagnostics.Timing("favorites_all_ms", clock.Elapsed.TotalMilliseconds);
             _diagnostics.Stage = _player.IsPlaying ? "playing" : "library_ready";
@@ -365,7 +366,7 @@ public partial class MainWindow
         return true;
     }
 
-    private void PublishFavoritesSnapshot(TrackRow[] rows)
+    private void PublishFavoritesSnapshot(TrackRow[] rows, bool recheckMarks = false)
     {
         _favoritesRefreshFailed = false;
         foreach (var row in rows) row.IsPlaying = _player.HasSource && _current?.RequestId == row.RequestId;
@@ -374,7 +375,7 @@ public partial class MainWindow
         _favoritesCacheRead = true;
         _favoritesCacheComplete = true;
         _diagnostics.TotalTracks = _diagnostics.LoadedTracks = rows.Length;
-        if (_section == "favorites") ApplyFavoritesSnapshot(rows);
+        if (_section == "favorites") ApplyFavoritesSnapshot(rows, recheckMarks);
     }
 
     private static TrackRow FavoriteNumber(TrackRow row, int number, string? requestId = null, bool? available = null, bool? hasTrackMetadata = null)
@@ -389,9 +390,13 @@ public partial class MainWindow
         IsLiked = row.IsLiked, LikeStateKnown = row.LikeStateKnown, CanToggleLike = row.CanToggleLike, IsPlaying = row.IsPlaying
     };
 
-    private void ApplyFavoritesSnapshot(TrackRow[] rows)
+    private void ApplyFavoritesSnapshot(TrackRow[] rows, bool recheckMarks)
     {
-        if (_tracks.Count == rows.Length && _tracks.Zip(rows).All(pair => ReferenceEquals(pair.First, pair.Second))) return;
+        if (_tracks.Count == rows.Length && _tracks.Zip(rows).All(pair => ReferenceEquals(pair.First, pair.Second)))
+        {
+            if (recheckMarks && rows.Length > 0) QueueOfflineMarks(rows);
+            return;
+        }
         var selected = TracksList.SelectedItems.Cast<TrackRow>().Select(row => row.RequestId).ToHashSet(StringComparer.Ordinal);
         var scroll = FavoritesScroll(TracksList);
         var offset = scroll?.VerticalOffset ?? 0;

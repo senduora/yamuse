@@ -91,10 +91,13 @@ internal sealed class TrackRow : INotifyPropertyChanged
     internal bool HasOfflineQueueVariant { get; set; }
     internal bool CanPlayInQueue => CanPlay || HasOfflineQueueVariant;
     public string DownloadBadge => IsDownloaded ? "✓" : "";
-    public string Duration => DurationMs > 0 ? TimeSpan.FromMilliseconds(DurationMs).ToString(@"m\:ss") : "—";
+    public string Duration => DurationMs > 0 ? FormatElapsed(DurationMs / 1000) : "—";
+    internal static string FormatElapsed(long seconds) => seconds >= 3600
+        ? $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}"
+        : $"{seconds / 60}:{seconds % 60:00}";
     public double RowOpacity => CanPlay ? 1 : 0.45;
     private bool _isPlaying;
-    public bool IsPlaying { get => _isPlaying; set { _isPlaying = value; Changed(); } }
+    public bool IsPlaying { get => _isPlaying; set { if (_isPlaying == value) return; _isPlaying = value; Changed(); } }
     public bool Matches(string query) => Title.Contains(query, StringComparison.CurrentCultureIgnoreCase)
         || Artist.Contains(query, StringComparison.CurrentCultureIgnoreCase)
         || Album.Contains(query, StringComparison.CurrentCultureIgnoreCase);

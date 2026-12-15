@@ -21,9 +21,12 @@ internal sealed partial class OfflineLibrary
         if (selectedPath is not null && !IsIndexedPath(selectedPath))
             return exact ? null : new(selectedPath, track.LocalQuality ?? "Локальное аудио");
 
-        var library = LoadPlaybackLibrary();
-        if (library is null) return null;
+        return LoadPlaybackLibrary() is { } library ? ResolveIndexedTrack(track, library, exact) : null;
+    }
 
+    private LocalAudioSource? ResolveIndexedTrack(TrackRow track, LibraryCache library, bool exact)
+    {
+        var selectedPath = track.LocalPath;
         var preference = track.PreferredLocalVariant;
         var restoredDigest = preference.Sha256 is null ? track.RestoredLocalSha256 : null;
         var selected = selectedPath is not null && library.ById.TryGetValue(track.Id, out var variants)
@@ -55,18 +58,25 @@ internal sealed partial class OfflineLibrary
             ? ResolveIndexedPlaybackSource(track, item, library, selected: false, exact: false) : null;
     }
 
-    internal OfflineItem? FindCheckpointPlaybackItem(TrackRow track, out bool exactQuality)
+    // One restore uses one validated index for both audio and artwork. Never use
+    // the last playable fallback to rebind a checkpoint after an index failure.
+    internal Func<TrackRow, (OfflineItem? Item, bool ExactQuality, string? Artwork)> CaptureCheckpointLookup()
     {
-        exactQuality = false;
-        if (!IsAvailable) return null;
+        if (!IsAvailable) return static _ => default;
         var library = LoadLibrary();
-        var item = track.IsOfflineLibraryRow ? FindBoundCheckpointItem(track, library) : Find(track, library);
-        var preference = track.PreferredLocalVariant;
-        exactQuality = item is not null && (!track.IsOfflineLibraryRow
-            || MatchesSelectedQuality(item, preference)
-                && (track.RestoredLocalSha256 is { } expected ? StringComparer.OrdinalIgnoreCase.Equals(item.Sha256, expected)
-                    : IsUnambiguousSelectedCopy(item, preference, library)));
-        return item;
+        return track =>
+        {
+            var item = track.IsOfflineLibraryRow ? FindBoundCheckpointItem(track, library) : Find(track, library);
+            var preference = track.PreferredLocalVariant;
+            var exact = item is not null && (!track.IsOfflineLibraryRow
+                || MatchesSelectedQuality(item, preference)
+                    && (track.RestoredLocalSha256 is { } expected ? StringComparer.OrdinalIgnoreCase.Equals(item.Sha256, expected)
+                        : IsUnambiguousSelectedCopy(item, preference, library)));
+            var artwork = track.CoverUri is null
+                ? FindPlaybackArtwork(track.Id, PlaybackStateStore.ArtworkAlbumId(track.Id, track.RequestId, track.AlbumId), item, library)
+                : null;
+            return (item, exact, artwork);
+        };
     }
 
     private static bool MatchesSelectedQuality(OfflineItem item,
@@ -132,10 +142,48 @@ internal sealed partial class OfflineLibrary
         return exact ?? library.ById.GetValueOrDefault(track.Id)?.FirstOrDefault(Ready);
     }
 
-    internal LocalAudioSource? FindCatalogPlaybackMark(TrackRow track)
+    // The lookup belongs to one badge refresh. File validity, rejections and
+    // verified variants are still evaluated for each row, including repeats.
+    internal Func<TrackRow, (LocalAudioSource? Source, bool HasQueueVariant)> CapturePlaybackMarks(
+        bool offlineRowsOnly, OfflineCopyChecks? checks)
     {
-        if (!IsAvailable) return null;
-        var library = LoadLibrary();
+        if (!IsAvailable) return static _ => default;
+        var library = offlineRowsOnly ? LoadPlaybackLibrary() : LoadLibrary();
+        if (library is null) return static _ => default;
+        return track =>
+        {
+            if (track.IsOfflineLibraryRow)
+            {
+                if (track.LocalPath is { } path && !IsIndexedPath(path)) return default;
+                var exact = ResolveIndexedTrack(track, library, exact: true);
+                var file = ApplyOfflineCopyCheck(track, exact, checks, allowAlternate: false, library);
+                return (file, file is null && ResolveIndexedTrack(track, library, exact: false) is { Bytes: not null });
+            }
+            var candidate = FindCatalogPlaybackMark(track, library);
+            var source = ApplyOfflineCopyCheck(track, candidate, checks, allowAlternate: true, library);
+            return (source, source is null && !track.Available && candidate is { Bytes: not null });
+        };
+    }
+
+    internal LocalAudioSource? ApplyOfflineCopyCheck(TrackRow track, LocalAudioSource? source,
+        OfflineCopyChecks? checks, bool allowAlternate)
+        => ApplyOfflineCopyCheck(track, source, checks, allowAlternate, null);
+
+    private LocalAudioSource? ApplyOfflineCopyCheck(TrackRow track, LocalAudioSource? source,
+        OfflineCopyChecks? checks, bool allowAlternate, LibraryCache? library)
+    {
+        if (source is not { Bytes: not null } || checks is null || AllowsVerifiedCopy(checks, track.Id, source)) return source;
+        if (!allowAlternate) return null;
+        var alternates = library is null ? ResolveAlternatePlaybackSources(track, source)
+            : ResolveAlternatePlaybackSources(track, source, library);
+        return alternates.FirstOrDefault(alternate => AllowsVerifiedCopy(checks, track.Id, alternate));
+    }
+
+    internal LocalAudioSource? FindCatalogPlaybackMark(TrackRow track)
+        => IsAvailable ? FindCatalogPlaybackMark(track, LoadLibrary()) : null;
+
+    private LocalAudioSource? FindCatalogPlaybackMark(TrackRow track, LibraryCache library)
+    {
         var item = Find(track, library);
         return item is not null ? ResolveIndexedPlaybackSource(track, item, library, selected: false, exact: false) : null;
     }

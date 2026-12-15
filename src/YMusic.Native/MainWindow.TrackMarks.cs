@@ -7,11 +7,15 @@ public partial class MainWindow
 {
     // Rows are independent view instances. Their marks are keyed by the service
     // track identity, never by playlist position or a particular album context.
-    private IEnumerable<TrackRow> KnownTrackRows() => _tracks.Concat(_favoritesCache).Concat(_waveTracks).Concat(_queue)
+    private IEnumerable<TrackRow> AllTrackRows() => _tracks.Concat(_favoritesCache).Concat(_waveTracks).Concat(_queue)
         .Concat(_catalogItems.Select(item => item.Track).OfType<TrackRow>())
         .Concat(_homeSections.SelectMany(section => section.Items).Select(item => item.Track).OfType<TrackRow>())
         .Concat(_artistDetails?.TopTracks ?? [])
-        .Concat(_current is { } current ? [current] : Array.Empty<TrackRow>()).Distinct();
+        .Concat(_current is { } current ? [current] : Array.Empty<TrackRow>());
+
+    // Only deduplicate the instances that need a disk lookup for this download.
+    private IEnumerable<TrackRow> KnownTrackRows(string? trackId = null) =>
+        (trackId is null ? AllTrackRows() : AllTrackRows().Where(row => row.Id == trackId)).Distinct();
 
     private void ApplyTrackLikeStates(IEnumerable<TrackRow> rows)
     {

@@ -1,5 +1,4 @@
 using OfflineCopyCheck = YMusic.Native.OfflineLibrary.OfflineCopyCheck;
-using OfflineCopyChecks = YMusic.Native.OfflineLibrary.OfflineCopyChecks;
 
 namespace YMusic.Native;
 
@@ -78,21 +77,13 @@ public partial class MainWindow
         // The badge belongs to the row's exact version, even when resuming an
         // existing occurrence can retry an indexed candidate under a held handle.
         var exactSource = track.IsOfflineLibraryRow && !requireExactOfflineVariant
-            ? ApplyOfflineCopyCheck(track, _offline.ResolvePlaybackSource(track, requireExactOfflineVariant: true), checks, allowAlternate: false)
-            : ApplyOfflineCopyCheck(track, source, checks, allowAlternate: !exact);
+            ? _offline.ApplyOfflineCopyCheck(track, _offline.ResolvePlaybackSource(track, requireExactOfflineVariant: true), checks, allowAlternate: false)
+            : _offline.ApplyOfflineCopyCheck(track, source, checks, allowAlternate: !exact);
         var indexed = exactSource is { Bytes: not null } ? exactSource : null;
         var queueVariant = (track.IsOfflineLibraryRow || !track.Available) && indexed is null
             && (exact ? _offline.ResolvePlaybackSource(track) : source) is { Bytes: not null };
         ApplyOfflineMarks([new(track, indexed?.Path, indexed?.Quality, queueVariant)]);
         return source;
-    }
-
-    private LocalAudioSource? ApplyOfflineCopyCheck(TrackRow track, LocalAudioSource? source,
-        OfflineCopyChecks? checks, bool allowAlternate)
-    {
-        if (source is not { Bytes: not null } || checks is null || _offline.AllowsVerifiedCopy(checks, track.Id, source)) return source;
-        return allowAlternate ? _offline.ResolveAlternatePlaybackSources(track, source)
-            .FirstOrDefault(alternate => _offline.AllowsVerifiedCopy(checks, track.Id, alternate)) : null;
     }
 
     private bool CanNavigateToTrack(TrackRow track, bool requireExactOfflineVariant = false)
@@ -523,7 +514,7 @@ public partial class MainWindow
             if (refreshDetails) ApplyOfflineStates(KnownTrackRows().Append(track).Distinct());
             else
             {
-                var rows = KnownTrackRows().Where(row => row.Id == track.Id).Append(track).Distinct().ToArray();
+                var rows = KnownTrackRows(track.Id).Append(track).Distinct().ToArray();
                 ApplyOfflineMarks(ReadOfflineMarks(rows, _lifetime.Token, CurrentOfflineDownloadChecks));
                 if (recheckBackground) QueueOfflineMarks(KnownTrackRows().ToArray());
             }

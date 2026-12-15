@@ -103,6 +103,8 @@ public partial class MainWindow
         HideCollectionHero();
         _section = section;
         if (section != "queue") StopQueueOfflineWatcher();
+        if (section == "download-center") _ = RefreshDownloadStorageAsync();
+        else _downloadStorageCts?.Cancel();
         FitTrackColumns();
         CollectionOptionsPopup.IsOpen = false;
         CollectionToolbar.Visibility = section is "search" or "download-center" ? Visibility.Collapsed : Visibility.Visible;

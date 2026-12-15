@@ -34,6 +34,10 @@ internal static partial class Program
                 && !f.Resolves.ContainsKey("109") && f.Library.GetPlaylists().Single().Tracks.Count == 3,
                 "sharing the unchanged refresh suppressed a later addition or repeated a finished transfer");
         });
+        await Run("FavoritesSync: committed audio waits for deferred index recovery before publishing download marks",
+            () => AfDeferredIndexRecovery(blockRecovery: false));
+        await Run("FavoritesSync: failed cleanup protects the index without retrying committed audio",
+            () => AfDeferredIndexRecovery(blockRecovery: true));
         await Run("FavoritesSync: large collection tops up new server likes before hashing saved copies", async () =>
         {
             const int cached = 3900;
@@ -1766,6 +1770,58 @@ internal static partial class Program
         fixture.RefreshReleased.TrySetResult();
         await Af061DownloadsIdle(fixture);
         Assert(fixture.Library.Read().Count == rows.Length, "ready fixture did not save the expected favorite snapshot");
+    }
+
+    private static async Task AfDeferredIndexRecovery(bool blockRecovery)
+    {
+        using var f = new Af060Fixture(blockRecovery ? "sync-blocked-recovery" : "sync-deferred-recovery");
+        UlSet(f.Window, "_concurrentDownloads", 1);
+        var gate = Pc0317Get<SemaphoreSlim>(f.Library, "_writeLock");
+        var state = Pc0317Get<object>(f.Library, "_directoryState");
+        var deferred = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Library.TemporaryPublicationCheckpoint = point =>
+        {
+            if (point != "index-before-retiring-backup" || deferred.Task.IsCompleted) return;
+            // Queue a waiter before the writer releases its lock so the real
+            // recovery task cannot retire the backup until we inspect the UI.
+            deferred.SetResult(gate.WaitAsync());
+            throw new IOException("Fixture: defer retirement of the previous index");
+        };
+        f.AddServerFavorite("101");
+        f.AddServerFavorite("102");
+        f.RefreshReleased.TrySetResult();
+        await f.Window.RefreshLibraryAsync();
+        var idle = Af061DownloadsIdle(f);
+        var hold = await deferred.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await hold.WaitAsync(TimeSpan.FromSeconds(5));
+        var journal = Path.Combine(f.Library.DirectoryPath, ".ym-index.recovery");
+        FileStream? blocker = null;
+        try
+        {
+            await Until(() => Pc0317Get<Task?>(state, "RecoveryTask") is { IsCompleted: false });
+            Assert(File.Exists(journal), "the fixture did not leave a pending index transaction");
+            Assert(await Task.WhenAny(idle, Task.Delay(250)) != idle && f.Queue.Running,
+                "the queue finished while offline marks still failed with a pending recovery");
+            if (blockRecovery) blocker = File.Open(journal, FileMode.Open, FileAccess.Read, FileShare.None);
+        }
+        finally { gate.Release(); }
+        using (blocker)
+        {
+            await idle;
+            Assert(f.Queue.Entries.Count == 2 && f.Queue.Entries.All(entry => entry.State == DownloadEntryState.Completed)
+                && f.Downloads.Count == 2 && f.Downloads.Values.All(count => count == 1),
+                "deferred cleanup changed a committed download or repeated a transfer");
+            if (blockRecovery)
+            {
+                var error = await Throws<MusicException>(() => { f.Library.Read(); return Task.CompletedTask; });
+                Assert(error.OfflineStorageRetryable && File.Exists(journal), "a recovery failure did not protect the index");
+            }
+        }
+        if (blockRecovery) await f.Library.RecoverPendingAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        else Assert(SaField<List<TrackRow>>(f.Window, "_favoritesCache").Count(row => row.IsDownloaded) == 2,
+            "deferred cleanup lost download marks");
+        Assert(f.Library.Read().Count == 2 && f.Library.GetPlaylists().Single().Tracks.Count == 2 && !File.Exists(journal),
+            "the recovered indexes were not readable after cleanup");
     }
 
     private static async Task Af061DownloadsIdle(Af060Fixture fixture)

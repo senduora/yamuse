@@ -269,7 +269,7 @@
               </DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
               <GridViewColumn Width="190"><GridViewColumn.Header><GridViewColumnHeader Content="ИСПОЛНИТЕЛЬ" Tag="Artist" Click="TrackSort_Click" Cursor="Hand" Padding="10,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><ContentControl Content="{Binding}" ContentTemplate="{StaticResource TrackArtistLinks}" VerticalAlignment="Center"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
               <GridViewColumn Width="180"><GridViewColumn.Header><GridViewColumnHeader Content="АЛЬБОМ" Tag="Album" Click="TrackSort_Click" Cursor="Hand" Padding="10,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><Button Tag="{Binding}" Click="TrackAlbum_Click" Style="{StaticResource ArtistLink}" ToolTip="Открыть альбом" VerticalAlignment="Center"><TextBlock Text="{Binding Album}" TextTrimming="CharacterEllipsis"/></Button></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
-              <GridViewColumn Width="64"><GridViewColumn.Header><GridViewColumnHeader Content="ВРЕМЯ" Tag="Duration" Click="TrackSort_Click" Cursor="Hand" Padding="4,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Duration}" Foreground="{StaticResource MutedBrush}" FontSize="12" HorizontalAlignment="Right" Margin="0,0,8,0"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
+              <GridViewColumn Width="64"><GridViewColumn.Header><GridViewColumnHeader Content="ВРЕМЯ" Tag="Duration" Click="TrackSort_Click" Cursor="Hand" Padding="4,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Duration}" Foreground="{StaticResource MutedBrush}" FontSize="12" HorizontalAlignment="Right"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
             </GridView>
           </ListView.View>
         </ListView>
@@ -590,7 +590,7 @@
           </Grid>
         </Grid>
         <Grid x:Name="TimelinePanel" Grid.Row="1" Grid.ColumnSpan="3" VerticalAlignment="Center" Margin="0,3,0,0">
-          <Grid.ColumnDefinitions><ColumnDefinition Width="44"/><ColumnDefinition Width="*"/><ColumnDefinition Width="44"/></Grid.ColumnDefinitions>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="56"/><ColumnDefinition Width="*"/><ColumnDefinition Width="56"/></Grid.ColumnDefinitions>
           <TextBlock x:Name="PositionText" Text="0:00" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center"/>
           <Grid Grid.Column="1" x:Name="TimelineSeekHost">
             <local:PlaybackSeekSlider x:Name="SeekSlider" Style="{StaticResource {x:Type Slider}}" Minimum="0" Maximum="1" IsMoveToPointEnabled="True" IsEnabled="False" PreviewKeyUp="Seek_KeyUp" AutomationProperties.Name="Позиция воспроизведения"/>

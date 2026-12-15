@@ -38,6 +38,7 @@ internal static partial class Program
         await Run("FavoritesCache: the metadata recovery budget spans pages and preserves the validated cache", FcMetadataRecoveryBudget);
         await Run("FavoritesCache: owner switch discards a late mutation and the close drain waits for all admitted owners", FcMutationAndDrain);
         await Run("FavoritesCache: cold 100-row IO stays off dispatcher while cooperative appends preserve queue and UI marks", FcColdWorker);
+        await Run("FavoritesCache: a completed download during cold loading reaches the newly published rows", FcColdDownload);
         await Run("FavoritesCache: replacement retains sort filter selection viewport and exact active queue occurrence", FcPresentation);
     }
 
@@ -794,6 +795,34 @@ internal static partial class Program
             && Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f.Store.FilePath(uid)))) == prior
             && SaField<HashSet<string>>(f.Window, "_favoriteTrackIds").SetEquals([next.Id]),
             "late mutation crossed accounts or changed the old account's admitted snapshot");
+    }
+
+    private static async Task FcColdDownload()
+    {
+        using var f = await FcFixture.Create("cold-download", []);
+        var row = FcRow(0);
+        f.Http.Likes = [FcLiked(row)];
+        var gate = f.Gate();
+        f.Window.FavoritesBeforeOfflineRead = async token =>
+        {
+            gate.Entered.TrySetResult();
+            await gate.Release.Task.WaitAsync(token).ConfigureAwait(false);
+        };
+        var refresh = f.Window.RefreshLibraryAsync();
+        await FcEntered(gate);
+        Assert(f.Source.Count == 0, "the first page was already visible");
+        Directory.CreateDirectory(f.Offline.DirectoryPath);
+        var wave = File.ReadAllBytes(WriteWave("cold-download.wav", .02));
+        var item = new OfflineItem(row.Id, row.RequestId, row.Title, row.Artist, row.Album, row.DurationMs,
+            "saved.wav", "wav", 0, wave.Length, Convert.ToHexString(SHA256.HashData(wave)), DateTimeOffset.UtcNow);
+        File.WriteAllBytes(Path.Combine(f.Offline.DirectoryPath, item.FileName), wave);
+        File.WriteAllText(Path.Combine(f.Offline.DirectoryPath, "library.index.json"), JsonSerializer.Serialize(new[] { item }));
+        SaInvoke(f.Window, "RefreshDownloadedMarks");
+        gate.Release.TrySetResult();
+        await FcComplete(refresh);
+        await f.Saved();
+        Assert(f.Source.Single().DownloadedPath == f.Offline.ResolvePath(item.FileName) && f.Http.MetadataBatches.Count == 1,
+            "a download completed before the first page was visible but its badge was lost");
     }
 
     private static async Task FcColdWorker()

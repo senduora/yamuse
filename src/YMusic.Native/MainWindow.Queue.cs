@@ -360,6 +360,22 @@ public partial class MainWindow
     {
         if (_section == "queue")
         {
+            // A cursor move keeps the same immutable row snapshot. Rebuilding the
+            // sorted view here resets WPF selection and recycles visible containers.
+            if (_shownQueue is { } visible && ReferenceEquals(visible.Rows, _queue))
+            {
+                if (visible.Cursor != _playbackQueue.CurrentOccurrenceToken)
+                {
+                    visible.Cursor = _playbackQueue.CurrentOccurrenceToken;
+                    _shownQueue = visible;
+                    SelectVisibleQueueOccurrence(_playbackQueue.CurrentIndex);
+                }
+                if (_offlineMarksCts is null) ApplyOfflineStates(visible.Rows);
+                UpdateQueuePlayingIndex();
+                UpdateIdleQueueMessage();
+                UpdateQueueEditingControls();
+                return;
+            }
             // Read the displayed occurrence tokens before rendering. Append can already have evicted earlier rows.
             var selection = _shownQueue is { } shown && shown.Replacement == _playbackQueue.ReplacementVersion
                 && shown.Cursor == _playbackQueue.CurrentOccurrenceToken ? ReadQueueSelection(shown.Rows, index => shown.Tokens[index]) : null;

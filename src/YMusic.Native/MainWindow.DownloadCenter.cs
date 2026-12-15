@@ -14,6 +14,7 @@ public partial class MainWindow
     private Grid? _downloadCenterView;
     private TextBlock? _downloadCenterSummary, _downloadCenterNotice;
     private Button? _downloadPauseButton, _downloadResumeButton, _downloadRetryButton, _downloadStorageButton;
+    private CancellationTokenSource? _downloadStorageCts;
     private Button? _downloadUnlikeButton, _downloadSelectUnavailableButton;
     private TextBlock? _downloadSelectionText;
     private int _downloadUnlikeTotal, _downloadUnlikeCompleted;
@@ -67,7 +68,7 @@ public partial class MainWindow
         _downloadSelectUnavailableButton = AddButton("Недоступные", "DownloadSelectUnavailableButton", (_, _) => SelectUnavailableDownloads());
         _downloadSelectUnavailableButton.ToolTip = "Выделить недоступные треки из «Мне нравится». Для своего выбора используйте Ctrl или Shift.";
         _downloadUnlikeButton = AddButton("Убрать лайк", "DownloadUnlikeButton", async (_, _) => await UnlikeSelectedDownloadAsync());
-        _downloadStorageButton = AddButton("Занято: …", "DownloadStorageButton", (_, _) => RefreshDownloadStorage());
+        _downloadStorageButton = AddButton("Занято: …", "DownloadStorageButton", async (_, _) => await RefreshDownloadStorageAsync());
         _downloadStorageButton.ToolTip = "Размер файлов из индекса приложения. Посторонние файлы не учитываются. Нажмите, чтобы обновить.";
         _downloadSelectionText = new TextBlock { Name = "DownloadSelectionText", FontSize = 11, Foreground = (Brush)FindResource("MutedBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new(4, 0, 0, 4) };
         actions.Children.Add(_downloadSelectionText);
@@ -110,7 +111,7 @@ public partial class MainWindow
         columns.Columns.Add(new() { Header = DownloadSortHeader("Получено / размер", ListSortField.Size), Width = 172, DisplayMemberBinding = new Binding(nameof(DownloadEntry.SizeText)) });
         columns.Columns.Add(new() { Header = DownloadSortHeader("Причина ошибки", ListSortField.Error), Width = 290, CellTemplate = TextTemplate(nameof(DownloadEntry.Error), wrap: true) });
         list.View = columns; Grid.SetRow(list, 3); grid.Children.Add(list);
-        RefreshDownloadCenter(); RefreshDownloadStorage();
+        RefreshDownloadCenter();
 
         Button AddButton(string text, string name, RoutedEventHandler click)
         {
@@ -206,23 +207,35 @@ public partial class MainWindow
             : !_offlineMaintenance && !_catalogShowing && _session is not null && !DownloadQueueRestoreCanRetry
                 && TracksList.SelectedItems.Cast<TrackRow>().Any(track => track is { Available: true, LocalPath: null });
     }
-    private void RefreshDownloadStorage()
+    private async Task RefreshDownloadStorageAsync()
     {
-        if (_downloadStorageButton is null) return;
+        if (_closed || _downloadStorageButton is null || _section != "download-center") return;
+        _downloadStorageCts?.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _downloadStorageCts = request;
         try
         {
-            // Inspect only indexed paths when explicitly refreshed or a batch ends.
-            // No directory enumeration or per-progress-tick filesystem work.
-            long bytes = 0;
-            foreach (var item in _offline.Read().DistinctBy(item => item.FileName, StringComparer.OrdinalIgnoreCase))
-            {
-                var file = new FileInfo(_offline.ResolvePath(item.FileName));
-                if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0 && file.Length == item.Bytes) bytes += item.Bytes;
-            }
-            _downloadStorageButton.Content = $"{DownloadEntry.FormatBytes(bytes)} ↻";
+            var bytes = await Task.Run(() => ReadDownloadStorage(request.Token), request.Token);
+            if (!request.IsCancellationRequested) _downloadStorageButton.Content = $"{DownloadEntry.FormatBytes(bytes)} ↻";
         }
-        catch (Exception error) when (error is MusicException or IOException or UnauthorizedAccessException)
-        { _downloadStorageButton.Content = "Размер недоступен ↻"; }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception error) when (error is MusicException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            if (!request.IsCancellationRequested) _downloadStorageButton.Content = "Размер недоступен ↻";
+        }
+        finally { if (ReferenceEquals(_downloadStorageCts, request)) _downloadStorageCts = null; }
+    }
+
+    private long ReadDownloadStorage(CancellationToken token)
+    {
+        long bytes = 0;
+        foreach (var item in _offline.Read().DistinctBy(item => item.FileName, StringComparer.OrdinalIgnoreCase))
+        {
+            token.ThrowIfCancellationRequested();
+            var file = new FileInfo(_offline.ResolvePath(item.FileName));
+            if (file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0 && file.Length == item.Bytes) bytes += item.Bytes;
+        }
+        return bytes;
     }
     private void FlushDownloadProgress()
     {
@@ -330,14 +343,14 @@ public partial class MainWindow
     private async void DownloadCenter_Click(object sender, RoutedEventArgs e)
     {
         if (!_offline.IsAvailable) { SetStatus(BrandPaths.OfflineUnavailableMessage, true); return; }
-        SetSection("download-center", "Центр загрузок"); DownloadCenterNav.BringIntoView(); RefreshDownloadCenter(); RefreshDownloadStorage();
+        SetSection("download-center", "Центр загрузок"); DownloadCenterNav.BringIntoView(); RefreshDownloadCenter();
         await RetryDownloadQueueRestoreAsync();
     }
 
     private bool CanUnlikeDownload(DownloadEntry? entry) => entry is not null && !entry.Active && !_closed && !_demo && !_catalogWriting
         && _session is not null && _account is not null && _downloadQueueAccountUid == _account.Uid
         && _downloadQueueAccountGeneration == _accountGeneration && _favoriteIdsKnown && _favoriteTrackIds.Contains(entry.Track.Id)
-        && entry.Track.Id.Length > 0 && entry.Track.RequestId.Split(':', 2)[0] == entry.Track.Id && _downloadQueue.Entries.Contains(entry);
+        && HasValidTrackReference(entry.Track) && _downloadQueue.Contains(entry);
     private void RefreshDownloadUnlikeAction()
     {
         if (_downloadUnlikeButton is null || _downloadEntriesList is null) return;

@@ -1060,7 +1060,7 @@ public partial class MainWindow : Window
         UpdateShellState();
         TryAutomaticTransition();
     }
-    private static string FormatTime(TimeSpan time) => time.TotalHours >= 1 ? time.ToString(@"h\:mm\:ss") : time.ToString(@"m\:ss");
+    private static string FormatTime(TimeSpan time) => TrackRow.FormatElapsed(Math.Max(0, time.Ticks / TimeSpan.TicksPerSecond));
     private void Seek_Start(object sender, MouseButtonEventArgs e) { _seekGesture?.Start(sender, e); if (_seekDragging) PositionText.Text = FormatTime(TimeSpan.FromSeconds(SeekSlider.Value)); }
     private void Seek_End(object sender, MouseButtonEventArgs e) => _seekGesture?.End(sender, e);
     private void Seek_KeyUp(object sender, KeyEventArgs e)

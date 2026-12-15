@@ -23,6 +23,7 @@ internal sealed class DownloadEntry(TrackRow track, AudioQuality? automaticFavor
     public string Artist => Track.Artist;
     public DownloadEntryState State { get; private set; } = DownloadEntryState.Queued;
     public long Bytes { get; private set; }
+    internal long AddBytesTo(long total) => Bytes > long.MaxValue - total ? long.MaxValue : total + Bytes;
     public long? TotalBytes { get; private set; }
     public string Error { get; private set; } = "";
     public int Attempts { get; private set; }
@@ -111,6 +112,9 @@ internal sealed class DownloadQueueState
     internal const string EmptyNotice = "Выберите треки или скачайте плейлист целиком.";
     private readonly int _ownerThread = Environment.CurrentManagedThreadId;
     public ObservableCollection<DownloadEntry> Entries { get; } = [];
+    private HashSet<DownloadEntry>? _membership;
+    internal DownloadQueueState() => Entries.CollectionChanged += (_, _) => _membership = null;
+    internal bool Contains(DownloadEntry entry) => (_membership ??= Entries.ToHashSet()).Contains(entry);
     public string Label { get; private set; } = EmptyLabel;
     public string Notice { get; private set; } = EmptyNotice;
     public bool Running { get; private set; }
@@ -124,10 +128,19 @@ internal sealed class DownloadQueueState
     {
         get
         {
-            var removed = Entries.Count(entry => entry.State == DownloadEntryState.Removed);
+            int removed = 0, completed = 0, active = 0, failed = 0, excluded = 0;
+            long bytes = 0;
+            foreach (var entry in Entries)
+            {
+                if (entry.State == DownloadEntryState.Removed) removed++;
+                if (entry.State == DownloadEntryState.Completed) completed++;
+                if (entry.Active) active++;
+                if (entry.SkipFavoritesDownload) excluded++;
+                else if (entry.State == DownloadEntryState.Failed) failed++;
+                bytes = entry.AddBytesTo(bytes);
+            }
             var retained = Entries.Count - removed;
-            var summary = retained == 0 ? Label : $"{Label} · сохранено {Entries.Count(e => e.State == DownloadEntryState.Completed)}/{retained} · активно {Entries.Count(e => e.Active)} · ошибок {Entries.Count(e => e.State == DownloadEntryState.Failed && !e.SkipFavoritesDownload)} · {DownloadEntry.FormatBytes(Entries.Sum(e => e.Bytes))}";
-            var excluded = Entries.Count(entry => entry.SkipFavoritesDownload);
+            var summary = retained == 0 ? Label : $"{Label} · сохранено {completed}/{retained} · активно {active} · ошибок {failed} · {DownloadEntry.FormatBytes(bytes)}";
             if (excluded > 0) summary += $" · убрано из коллекции {excluded}";
             if (removed > 0) summary += $" · удалено {removed}";
             return summary;

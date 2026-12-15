@@ -18,6 +18,7 @@ internal static partial class Program
     {
         await Run("CoverAccent016: delayed forward and cached back keep the last palette and reject late artwork", Accent016Back);
         await Run("CoverAccent016: confirmed missing artwork fades to static over five seconds and recovers", Accent016Missing);
+        await Run("CoverAccent016: switching themes before a cover renders preserves all seven five-second transitions", Accent016EarlyTheme);
         await Run("CoverAccent016: successive tracks with the same cover recover from a miss and complete their palette", Accent016SameCover);
         await Run("CoverAccent016: visible mini player loads artwork and accent while the main window is hidden", Accent016HiddenMain);
         await Run("CoverAccent016: actual main mini and expanded play surfaces follow live colour without hovering", Accent016Surfaces);
@@ -96,6 +97,39 @@ internal static partial class Program
         File.WriteAllText(System.IO.Path.Combine(_directory, "accent016-back.json"), JsonSerializer.Serialize(new
         { cachedRedRequests = f.RedRequests, loadingPreservesPalette = true, staleResultRejected = true, transitionSeconds = 5,
             previous = visible.ToString(), midpoint = middle.ToString(), next = f.Controller.Brushes["AccentBrush"].Color.ToString(), realAccountAccessed = false }));
+    }
+
+    private static Task Accent016EarlyTheme()
+    {
+        var previous = ThemeManager.Mode;
+        ThemeManager.SetMode("Dark");
+        try
+        {
+            // Apply the cover and theme before WPF can render the first frame.
+            var image = new Image();
+            using var controller = new CoverAccentController(image, new ResourceDictionary(), () => null,
+                (_, _) => Task.FromResult<Color?>(Colors.Blue));
+            var initial = controller.Brushes["AccentBrush"].Color;
+            image.Source = Accent015Bitmap(32, 32, (_, _) => Colors.Blue);
+            var blue = CoverPalette.Readable(Colors.Blue);
+            Assert(controller.TargetColor == blue, "initial palette has not completed analysis");
+            ThemeManager.SetMode("Light");
+            if (!SystemParameters.ClientAreaAnimation)
+            {
+                Assert(controller.Clocks.Count == 0 && controller.Brushes["AccentBrush"].Color == blue, "disabled animations still started a transition");
+                return Task.CompletedTask;
+            }
+            Assert(controller.Clocks.Count == 7 && controller.Clocks.Values.All(clock => clock.CurrentState == ClockState.Active
+                && clock.Timeline.Duration.TimeSpan == TimeSpan.FromSeconds(5)), "theme change skipped a not-yet-rendered palette transition");
+            Assert(controller.Brushes["AccentBrush"].Color == initial, "changing themes advanced the primary color");
+            Accent015Seek(controller, 2.5);
+            Assert(controller.Brushes["AccentBrush"].Color != initial && controller.Brushes["AccentBrush"].Color != blue, "no intermediate color");
+            Accent015Seek(controller, 5.01);
+            Assert(controller.Brushes["AccentBrush"].Color == blue && controller.Brushes["AccentTextBrush"].Color == ThemeManager.ReadableAccent(blue),
+                "theme and primary did not reach the same palette");
+        }
+        finally { ThemeManager.SetMode(previous); }
+        return Task.CompletedTask;
     }
 
     private static async Task Accent016Missing()

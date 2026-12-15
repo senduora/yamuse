@@ -396,7 +396,7 @@ public partial class MainWindow
                 if (!_closed)
                 {
                     if (refreshBatchCopies && verifiedCopies is { Count: > 0 }) RememberOfflineDownloadChecks(verifiedCopies);
-                    RefreshDownloadedMarks(); RefreshDownloadCenter(); RefreshDownloadStorage();
+                    RefreshDownloadedMarks(); RefreshDownloadCenter(); _ = RefreshDownloadStorageAsync();
                     if (refreshBatchCopies && (offlineChanged || verifiedCopies is { Count: > 0 }
                         || initialRejectionVersion != _offline.DownloadVerificationRejectionVersion))
                         _ = RefreshCurrentOfflineViewAfterDownloadAsync();
@@ -513,12 +513,13 @@ public partial class MainWindow
                     var progress = new DownloadProgressSink(() => { Volatile.Write(ref transferred, true); dispatch.Request(); });
                     _downloadProgress[entry] = progress;
                     var saved = await _offline.SaveAsync(track, audio, entryToken, progress, recheckQuality: true);
+                    _offlineSaveRevision++;
                     offlineChanged = true;
                     // A concurrent same-key Save may supply an already committed
                     // file without any media transfer by this run.
                     if (!Volatile.Read(ref transferred)) operation.Exclude(entry);
                     entry.Complete(saved.Bytes);
-                    ApplyOfflineStates(KnownTrackRows().Where(row => row.Id == track.Id));
+                    ApplyOfflineStates(KnownTrackRows(track.Id));
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
                 catch (OperationCanceledException) when (entryToken.IsCancellationRequested) { entry.SetState(DownloadEntryState.Paused); }
@@ -828,7 +829,7 @@ public partial class MainWindow
                             ReferenceEquals(_singleRemovalVerifiedFavorites, _pendingAutoFavorites) ? _singleRemovalVerifiedFavorites : null);
                 }
             }
-            RefreshDownloadCenter(); RefreshDownloadStorage();
+            RefreshDownloadCenter(); _ = RefreshDownloadStorageAsync();
             RefreshOfflineView(); RefreshDownloadedMarks();
             SetStatus(RemovalStatus(result) + (_autoFavoritesEnabled && !protectsCheckpoint && CanRestartAutoFavoritesAfterRemoval()
                 && !_deletedUntilConfirmedLike.Contains(track.Id)
@@ -913,7 +914,7 @@ public partial class MainWindow
                 _downloadsAutoSuspended = false;
                 resumeAutoFavorites = _autoFavoritesEnabled;
             }
-            RefreshDownloadCenter(); RefreshDownloadStorage();
+            RefreshDownloadCenter(); _ = RefreshDownloadStorageAsync();
             RefreshOfflineView(); RefreshDownloadedMarks();
             SetStatus(RemovalStatus(result) + (_autoFavoritesEnabled ? "" : " · автоскачивание выключено"), result.Preserved + result.Failed > 0);
             ShowMaintenance(RemovalStatus(result), 100);
@@ -1005,12 +1006,12 @@ public partial class MainWindow
     });
 
     private CatalogItem[] ReadOfflinePlaylists(CancellationToken token, OfflineCopyChecks? verifiedCopies)
-        => _offline.GetPlaylists().Select(playlist =>
-    {
-        var status = _offline.InspectPlaylistStatus(playlist.Owner, playlist.Kind, null, token, verifiedCopies);
-        return new CatalogItem(playlist.Kind, "offline-playlist", playlist.Title, status.Complete ? $"✓ Скачан · {status.Total} треков"
-            : $"Скачано {status.Downloaded} из {status.Total}", playlist.Owner, playlist.Kind);
-    }).ToArray();
+        => _offline.InspectSavedPlaylists(token, verifiedCopies).Select(item =>
+        {
+            var (playlist, status) = item;
+            return new CatalogItem(playlist.Kind, "offline-playlist", playlist.Title, status.Complete ? $"✓ Скачан · {status.Total} треков"
+                : $"Скачано {status.Downloaded} из {status.Total}", playlist.Owner, playlist.Kind);
+        }).ToArray();
 
     private Task ShowOfflinePlaylist(CatalogItem item)
     {
@@ -1034,10 +1035,8 @@ public partial class MainWindow
     private OfflinePlaylistView ReadOfflinePlaylist(string owner, string kind, string fallbackTitle, CancellationToken token,
         OfflineCopyChecks? verifiedCopies)
     {
-        token.ThrowIfCancellationRequested();
-        var title = _offline.GetPlaylists().FirstOrDefault(playlist => playlist.Owner == owner && playlist.Kind == kind)?.Title ?? fallbackTitle;
-        var rows = _offline.GetPlaylistTracks(owner, kind, verifiedCopies);
-        return new(title, rows, _offline.InspectPlaylistStatus(owner, kind, null, token, verifiedCopies));
+        var (title, rows, status) = _offline.ReadSavedPlaylist(owner, kind, token, verifiedCopies);
+        return new(title ?? fallbackTitle, rows, status);
     }
 
     private void SetOfflinePlaylistStatus(OfflinePlaylistStatus status)

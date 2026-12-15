@@ -200,12 +200,7 @@ internal sealed class CoverAccentController : IDisposable
             if (_clocks.Remove(key, out var previous)) previous.Controller?.Stop();
             if (remaining <= TimeSpan.Zero || !SystemParameters.ClientAreaAnimation || from == target)
             { HoldMutable(brush, target); continue; }
-            var animation = new ColorAnimation(from, target, new Duration(remaining)) { FillBehavior = FillBehavior.Stop };
-            var clock = (AnimationClock)animation.CreateClock(true);
-            _clocks[key] = clock;
-            brush.ApplyAnimationClock(SolidColorBrush.ColorProperty, clock, HandoffBehavior.SnapshotAndReplace);
-            clock.Controller!.Begin();
-            clock.Controller.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
+            StartTransition(key, brush, from, target, remaining);
         }
     }
 
@@ -219,11 +214,20 @@ internal sealed class CoverAccentController : IDisposable
             // of render tier; Windows' reduced-animation preference still wins.
             if (!animate || !SystemParameters.ClientAreaAnimation || current == target)
             { HoldMutable(brush, target); _clocks.Remove(key); continue; }
-            var animation = new ColorAnimation(current, target, new Duration(TransitionDuration))
-            { FillBehavior = FillBehavior.Stop };
-            var clock = animation.CreateClock(); _clocks[key] = clock;
-            brush.ApplyAnimationClock(SolidColorBrush.ColorProperty, clock, HandoffBehavior.SnapshotAndReplace);
+            StartTransition(key, brush, current, target, TransitionDuration);
         }
+    }
+
+    private void StartTransition(string key, SolidColorBrush brush, Color from, Color to, TimeSpan duration)
+    {
+        var animation = new ColorAnimation(from, to, new Duration(duration)) { FillBehavior = FillBehavior.Stop };
+        var clock = (AnimationClock)animation.CreateClock(true);
+        _clocks[key] = clock;
+        brush.ApplyAnimationClock(SolidColorBrush.ColorProperty, clock, HandoffBehavior.SnapshotAndReplace);
+        // Theme changes can arrive before the first render tick. The primary
+        // clock must already have a start time for its companions to follow.
+        clock.Controller!.Begin();
+        clock.Controller.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
     }
 
     private static IEnumerable<(string Key, Color Color)> Palette(Color color)

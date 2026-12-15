@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -300,7 +302,7 @@ internal sealed class PlaybackStateStore
         {
             var variant = row.IsOfflineLibraryRow ? row.PreferredLocalVariant : default;
             return new PlaybackTrackState(row.Id, row.RequestId, row.Title, row.Artist, row.Album, row.DurationMs,
-                row.Available, CopyArtists(row.Artists), row.AlbumId, ArtworkUri.Metadata(row.CoverUri),
+                row.Available, CopyArtists(row.Artists), row.AlbumId, CheckedCover(row.CoverUri),
                 row.PrimaryArtistNameToPersist, row.IsOfflineLibraryRow, variant.RequestId, variant.Codec, variant.Bitrate,
                 variant.ConfirmedBitrate, variant.Sha256,
                 row.IsOfflineLibraryRow && variant.Sha256 is null ? row.RestoredLocalSha256 : null);
@@ -323,22 +325,20 @@ internal sealed class PlaybackStateStore
     {
         ArgumentNullException.ThrowIfNull(snapshot); ArgumentNullException.ThrowIfNull(offline);
         Validate(snapshot);
+        if (snapshot.Tracks.Count == 0) return new([], -1, 0);
         var rows = new List<TrackRow>(snapshot.Tracks.Count);
         var mappedIndices = snapshot.PlayNextIndices is { Count: > 0 }
             ? Enumerable.Repeat(-1, snapshot.Tracks.Count).ToArray() : null;
         var currentIndex = -1;
+        var lookup = offline.CaptureCheckpointLookup();
         for (var i = 0; i < snapshot.Tracks.Count; i++)
         {
             var metadata = snapshot.Tracks[i];
             var probe = ToRow(metadata, rows.Count + 1, available: metadata.Available);
             // Only the library's validated index can supply a local path. The
             // snapshot has no path field and cannot open an arbitrary file.
-            var local = offline.FindCheckpointPlaybackItem(probe, out var exactQuality);
+            var (local, exactQuality, offlineCover) = lookup(probe);
             if (localOnly && local is null) continue;
-            // Editions may share audio but have different covers.
-            var offlineCover = probe.CoverUri is null
-                ? offline.FindPlaybackArtwork(metadata.Id, ArtworkAlbumId(metadata.Id, metadata.RequestId, metadata.AlbumId), local)
-                : null;
             var selected = exactQuality ? local : null;
             var row = ToRow(metadata, rows.Count + 1, available: !localOnly && metadata.Available,
                 selected is null ? null : offline.ResolvePath(selected.FileName),
@@ -372,7 +372,7 @@ internal sealed class PlaybackStateStore
             Number = number, Id = track.Id, RequestId = track.RequestId, Title = track.Title, Artist = track.Artist,
             Artists = CopyArtists(track.Artists), PrimaryArtistName = track.PrimaryArtistName,
             Album = track.Album, AlbumId = track.AlbumId, DurationMs = track.DurationMs,
-            CoverUri = ArtworkUri.Metadata(track.CoverUri) ?? ArtworkUri.Metadata(offlineCover),
+            CoverUri = CheckedCover(track.CoverUri) ?? CheckedCover(offlineCover),
             Available = track.OfflineOnly ? path is not null : available, DownloadedPath = path, DownloadedQuality = quality,
             IsOfflineLibraryRow = track.OfflineOnly,
             LocalSourceRequestId = track.OfflineOnly ? track.LocalSourceRequestId : null,
@@ -418,10 +418,10 @@ internal sealed class PlaybackStateStore
                 || (track.LocalSourceCodec is null) != (track.LocalSourceBitrate is null)
                 || track.LocalSourceCodec is { } codec && (track.LocalSourceRequestId is null || !ValidId(codec) || track.LocalSourceBitrate < 0)
                 || track.LocalSourceConfirmedBitrate is { } confirmed && (track.LocalSourceBitrate is null || confirmed <= 0)
-                || track.LocalSourceSha256 is { } sha256 && (track.LocalSourceBitrate is null || sha256.Length != 64 || !sha256.All(Uri.IsHexDigit))
+                || track.LocalSourceSha256 is { } sha256 && (track.LocalSourceBitrate is null || !ValidDigest(sha256))
                 || track.ExpectedLocalSourceSha256 is { } expected && (track.LocalSourceBitrate is null || track.LocalSourceSha256 is not null
-                    || expected.Length != 64 || !expected.All(Uri.IsHexDigit))
-                || track.CoverUri is not null && ArtworkUri.Metadata(track.CoverUri) is null
+                    || !ValidDigest(expected))
+                || track.CoverUri is not null && CheckedCover(track.CoverUri) is null
                 || !ValidText(track.Title) || !ValidText(track.Artist) || !ValidText(track.Album)
                 || !TrackRow.ValidPrimaryArtistName(track.PrimaryArtistName)
                 || track.DurationMs < 0 || track.DurationMs > MaximumDurationMs || track.Artists is null || track.Artists.Count > 100)
@@ -431,15 +431,43 @@ internal sealed class PlaybackStateStore
         }
     }
 
-    private static bool ValidId(string? id) => id is { Length: > 0 and <= 512 }
-        && id.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
+    // The five-second checkpoint retains the same immutable strings between captures.
+    // A new string (including one read from disk) always goes through the full check.
+    private static readonly ConditionalWeakTable<string, string> CheckedCovers = new();
+    private static string? CheckedCover(string? value)
+    {
+        if (value is null) return null;
+        if (CheckedCovers.TryGetValue(value, out var cached)) return cached;
+        if (ArtworkUri.Metadata(value) is not { } normalized) return null;
+        if (normalized == value) normalized = value;
+        CheckedCovers.TryAdd(value, normalized);
+        return normalized;
+    }
+
+    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789ABCDEFabcdef");
+    private static bool ValidDigest(string digest) => digest.Length == 64 && !digest.AsSpan().ContainsAnyExcept(HexDigits);
+
+    private static bool ValidId(ReadOnlySpan<char> id)
+    {
+        if (id.Length is 0 or > 512) return false;
+        foreach (var c in id)
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) return false;
+        return true;
+    }
     internal static bool ValidRequestId(string? requestId, string id)
     {
         if (requestId == id) return true;
-        if (requestId is null || requestId.Length > 1025 || !requestId.StartsWith(id + ":", StringComparison.Ordinal)) return false;
-        return ValidId(requestId[(id.Length + 1)..]);
+        var prefix = id.AsSpan();
+        return requestId is { Length: <= 1025 } && requestId.Length > prefix.Length && requestId[prefix.Length] == ':'
+            && requestId.AsSpan().StartsWith(prefix, StringComparison.Ordinal) && ValidId(requestId.AsSpan(prefix.Length + 1));
     }
-    private static bool ValidText(string? value) => value is { Length: <= 4096 } && !value.Any(char.IsControl);
+    private static bool ValidText(string? value)
+    {
+        if (value is null || value.Length > 4096) return false;
+        foreach (var c in value)
+            if (char.IsControl(c)) return false;
+        return true;
+    }
 
     private sealed class BoundedJsonStream : MemoryStream
     {

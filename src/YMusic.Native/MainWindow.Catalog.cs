@@ -559,12 +559,17 @@ public partial class MainWindow
     private static LikedId TrackReference(TrackRow row)
         => TryTrackReference(row) ?? throw new MusicException("Ссылка на трек не совпадает с выбранной записью.");
 
-    private static LikedId? TryTrackReference(TrackRow row)
+    private static bool HasValidTrackReference(TrackRow row)
     {
-        var parts = row.RequestId.Split(':', 2);
-        if (parts[0].Length == 0 || parts[0] != row.Id || parts.Length == 2 && (parts[1].Length == 0 || parts[1].Contains(':'))) return null;
-        return new(parts[0], parts.Length == 2 ? parts[1] : null);
+        if (string.IsNullOrEmpty(row.Id) || row.Id.Contains(':')) return false;
+        if (row.RequestId == row.Id) return true;
+        var request = row.RequestId.AsSpan();
+        return request.Length > row.Id.Length + 1 && request[row.Id.Length] == ':'
+            && request.StartsWith(row.Id, StringComparison.Ordinal) && !request[(row.Id.Length + 1)..].Contains(':');
     }
+
+    private static LikedId? TryTrackReference(TrackRow row) => HasValidTrackReference(row)
+        ? new(row.Id, row.RequestId == row.Id ? null : row.RequestId[(row.Id.Length + 1)..]) : null;
     private async void LikeTrack_Click(object sender, RoutedEventArgs e) => await SetLikeAsync(true);
     private async void UnlikeTrack_Click(object sender, RoutedEventArgs e) => await SetLikeAsync(false);
     private async Task SetLikeAsync(bool liked)
@@ -581,7 +586,9 @@ public partial class MainWindow
     private void UpdatePlayerLikeState()
     {
         if (PlayerLikeButton is null) return;
-        ApplyTrackLikeStates(KnownTrackRows());
+        // Like setters ignore unchanged values. Shared rows can be visited
+        // twice without constructing a collection-sized set on every selection.
+        ApplyTrackLikeStates(AllTrackRows());
         var liked = _current is { } row && _favoriteTrackIds.Contains(row.Id);
         PlayerLikeButton.Content = liked ? "\uEB52" : "\uEB51";
         PlayerLikeButton.Foreground = liked ? (System.Windows.Media.Brush)FindResource("AccentTextBrush") : (System.Windows.Media.Brush)FindResource("MutedBrush");

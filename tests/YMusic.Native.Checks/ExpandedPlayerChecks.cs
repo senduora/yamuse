@@ -33,6 +33,7 @@ internal static partial class Program
             await Run("Expanded player: large artwork and complete inline controls fit both supported window sizes", () => EpAppearance(() => artworkCalls));
             await Run("Expanded player: actual transport, exact seek, canceled drag, shared volume and confirmed like", EpTransport);
             await Run("Expanded player: lyrics slide left, share native timed lines, seek, follow and return to center", EpLyrics);
+            await Run("Expanded player: resizing during a lyrics scroll reflows visible lines without horizontal overflow", EpLyricsResize);
             await Run("Expanded player: reused cover retries after a temporary failure in fullscreen and ordinary lyrics", EpSameCoverRetry);
             await Run("Expanded player: refreshed timed lyrics reveal the same paused line and preserve manual scrolling", EpLyricsRefreshFollow);
             await Run("Expanded player: lyrics loading, errors, plain fallback and late account response stay isolated", EpLyricsStates);
@@ -196,6 +197,57 @@ internal static partial class Program
         await Until(() => list.Items.Count == 50 && Control<TextBlock>(w, "LyricsHeading").Text == f.Second.Title);
         Assert(EpField<TextBlock>(w, "_expandedPlayerTitle").Text == f.Second.Title && ReferenceEquals(list.ItemsSource, Control<ListBox>(w, "LyricsList").ItemsSource)
             && f.Lrclib.Seen.Count == 2, "current-track change retained old expanded metadata or started another lyrics pipeline");
+    }
+
+    private static async Task EpLyricsResize()
+    {
+        var results = new List<object>();
+        foreach (var expanded in new[] { false, true })
+        {
+            using var f = new ExpandedFixture("lyrics-resize-" + expanded); await f.Play();
+            var w = f.Window; w.Width = 1280; w.Height = 860; w.UpdateLayout();
+            EpClick(Control<Button>(w, "PlayPauseButton")); await Until(() => !f.Player.IsPlaying);
+            if (expanded) EpOpen(w);
+            EpClick(expanded ? EpElement<Button>(w, "ExpandedPlayerLyrics") : Control<Button>(w, "PlayerLyricsButton"));
+            var list = expanded ? EpField<ListBox>(w, "_expandedLyricsList") : Control<ListBox>(w, "LyricsList");
+            list.FontSize = 25; // Same text wraps at the narrow width in both views.
+            await Until(() => list.Items.Count == 50 && list.ActualWidth > 500);
+            var viewer = EpVisuals<ScrollViewer>(list).First();
+            var stack = EpVisuals<VirtualizingStackPanel>(list).First();
+            for (var i = 0; i < 6; i++)
+            {
+                EpInvoke(w, expanded ? "PauseExpandedLyricsFollow" : "PauseLyricsFollow");
+                SmoothScroll.CancelAnimation(viewer);
+                w.Width = 1280; w.Height = 860;
+                await Until(() => { w.UpdateLayout(); return viewer.ViewportWidth > 530; });
+                viewer.ScrollToVerticalOffset(viewer.ScrollableHeight * .73); w.UpdateLayout();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                Assert(viewer.VerticalOffset > 200, "lyrics did not scroll before the resize");
+                // Resize in the same layout cycle as a viewer or panel scroll.
+                if (i % 2 == 0) viewer.ScrollToVerticalOffset(125);
+                else ((IScrollInfo)stack).SetVerticalOffset(125);
+                w.UpdateLayout();
+                w.Width = 1050; w.Height = 680;
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                await Until(() =>
+                {
+                    w.UpdateLayout();
+                    if (Math.Abs(w.ActualWidth - 1050) >= 1 || viewer.ViewportWidth < 350 || viewer.ScrollableWidth >= 1) return false;
+                    var rows = EpVisuals<ListBoxItem>(list).Where(row =>
+                    {
+                        if (!row.IsVisible || list.ItemContainerGenerator.IndexFromContainer(row) < 0) return false;
+                        var y = row.TranslatePoint(new Point(), viewer).Y;
+                        return y < viewer.ViewportHeight && y > -row.ActualHeight;
+                    }).ToArray();
+                    return rows.Length > 1 && rows.All(row => row.ActualWidth <= viewer.ViewportWidth + 1)
+                        && rows.SelectMany(EpVisuals<TextBlock>).Any(text => text.ActualHeight > 45);
+                });
+                Assert(viewer.VerticalOffset > 0 && stack.IsItemsHost, "reflow reset the scroll or replaced the virtualized panel");
+                results.Add(new { expanded, i, viewer.ViewportWidth, viewer.ScrollableWidth, viewer.VerticalOffset });
+            }
+            Assert(f.Lrclib.Seen.Count == 1 && f.MediaCalls == 0, "resize reloaded lyrics or requested media");
+        }
+        File.WriteAllText(Path.Combine(_directory, "lyrics-resize.json"), JsonSerializer.Serialize(results));
     }
 
     private static async Task EpSameCoverRetry()

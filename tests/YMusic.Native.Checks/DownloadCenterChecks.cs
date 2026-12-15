@@ -15,6 +15,31 @@ internal static partial class Program
     private static async Task CheckDownloadCenter()
     {
         await Run("Download center: dispatcher ownership, bounded progress sink and safe errors", DownloadCenterModelChecks);
+        await Run("Download center: a selection from a replaced queue cannot target another entry with the same ID", async () =>
+        {
+            using var f = new UlFixture("replaced-entry");
+            await f.Start();
+            var old = f.Queue.Entries[0];
+            SaInvoke(f.Window, "SelectUnavailableDownloads");
+            Assert(f.Unlike.IsEnabled, "initial selection unavailable");
+            f.Queue.Replace(f.Rows, "Fixture", favoritesBatch: true);
+            await Call(f.Window, "UnlikeDownloadsAsync", (object)new[] { old });
+            Assert(f.Writes.IsEmpty, "stale entry retained its membership after queue replacement");
+            SaInvoke(f.Window, "SelectUnavailableDownloads");
+            Assert(f.Unlike.IsEnabled && f.List.SelectedItems.Count == 2, "new entries did not acquire membership");
+        });
+        await Run("Download center: aggregate byte counts cannot overflow the visible summary", () =>
+        {
+            var queue = new DownloadQueueState();
+            queue.Replace([DcTrack("1"), DcTrack("2"), DcTrack("3")], "Fixture");
+            queue.Entries[0].Complete(long.MaxValue);
+            queue.Entries[1].Complete(1);
+            queue.Entries[2].SetState(DownloadEntryState.Failed);
+            Assert(queue.Summary.Contains("сохранено 2/3") && queue.Summary.Contains("ошибок 1")
+                && queue.Summary.Contains(DownloadEntry.FormatBytes(long.MaxValue)), "incorrect aggregate after overflow");
+            Assert(PlaylistTransferProgress.Read(queue.Entries).ReceivedBytes == long.MaxValue, "transfer progress byte count wrapped");
+            return Task.CompletedTask;
+        });
         await Run("Download center: the confirmed context row sets the WPF range anchor without changing its group", DownloadCenterContextAnchor);
         await Run("Download center: bounded workers, individual progress, pause and explicit resume preserve completed files", DownloadCenterPauseResume);
         await Run("Download center: limits one and ten bound active requests and cancellation admission", DownloadCenterLimits);
@@ -123,7 +148,7 @@ internal static partial class Program
         Assert(fixture.Requests["1"] == 1 && fixture.Requests["2"] == 2 && fixture.Requests.GetValueOrDefault("3") == 0, "retry attempted completed or unavailable rows");
         Assert(fixture.Queue.Entries[1].State == DownloadEntryState.Completed && fixture.Queue.Entries[1].Error == "" && fixture.Queue.Entries[1].Attempts == 2, "successful retry retained stale error or attempts");
         File.WriteAllBytes(Path.Combine(fixture.Library.DirectoryPath, "foreign-file.mp3"), new byte[1024 * 1024]);
-        SaInvoke(fixture.Window, "RefreshDownloadStorage");
+        await Call(fixture.Window, "RefreshDownloadStorageAsync");
         var button = SaVisuals<Button>(fixture.Window.DownloadCenterView).Single(b => b.Name == "DownloadStorageButton");
         Assert(button.Content.ToString()!.Contains(DownloadEntry.FormatBytes(2L * DownloadCenterFixture.Media.Length)), "storage counted foreign files instead of indexed audio");
         var view = fixture.Window.DownloadCenterView; view.Measure(new Size(1100, 500)); view.Arrange(new Rect(0, 0, 1100, 500)); view.UpdateLayout();

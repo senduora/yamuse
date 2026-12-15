@@ -204,6 +204,23 @@ public partial class MainWindow
 
     private static void RegisterLyricsPageScroll(ListBox list, Action<bool> setHeld, Action pauseFollow)
     {
+        // During a vertical scroll WPF can retain the previous horizontal
+        // extent even after wrapped lyrics narrow. Coalesce width changes
+        // and remeasure the current panel without resetting the scroll.
+        var reflowPending = false;
+        list.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, args) =>
+        {
+            if (args.ViewportWidthChange >= 0 || args.ViewportWidth <= 0 || reflowPending) return;
+            reflowPending = true;
+            list.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+            {
+                reflowPending = false;
+                if (list.IsVisible && FindViewer(list)?.Content is ItemsPresenter presenter && VisualTreeHelper.GetChildrenCount(presenter) > 0
+                    && VisualTreeHelper.GetChild(presenter, 0) is VirtualizingStackPanel panel)
+                    panel.InvalidateMeasure();
+            }));
+        }));
+
         static bool IsPageButton(object source) => source is RepeatButton
         { Name: "PageBefore" or "PageAfter", TemplatedParent: ScrollBar { Orientation: Orientation.Vertical } };
 
