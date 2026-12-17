@@ -124,6 +124,7 @@ internal static partial class Program
         await CheckCatalogPlaylistWrites();
         await CheckFavoritesCacheStore();
         await CheckFavoritesCache();
+        await CheckPerformanceRegressions();
         await CheckQueueEditing();
         await CheckPlaybackOptions();
         await CheckDownloadRestore();

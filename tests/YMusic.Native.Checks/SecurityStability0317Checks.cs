@@ -127,7 +127,7 @@ internal static partial class Program
         File.WriteAllText(Path.Combine(music, "library.index.json"), JsonSerializer.Serialize(new[] { item }));
         using var library = new OfflineLibrary(music, new AudioBuffer(Path.Combine(f.DirectoryPath, "offline-buffer"), new R4NoNetwork()));
         var track = new TrackRow { Id = item.Id, RequestId = item.RequestId, Title = item.Title };
-        var list = new ListView(); list.Items.Add(track); list.SelectedItem = track;
+        var list = new BatchSelectionListView(); list.Items.Add(track); list.SelectedItem = track;
         R4Set(f.Window, "TracksList", list); R4Set(f.Window, "_offline", library);
         R4Set(f.Window, "_tracks", new TrackRows()); R4Set(f.Window, "_favoritesCache", new List<TrackRow>());
         R4Set(f.Window, "_waveTracks", new List<TrackRow>()); R4Set(f.Window, "_playbackQueue", new PlaybackQueue());

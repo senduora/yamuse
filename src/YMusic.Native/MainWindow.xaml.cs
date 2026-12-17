@@ -287,7 +287,7 @@ public partial class MainWindow : Window
         if (!skipInitialSave)
             _pendingSessionChange = new(_accountGeneration, session, _ownedStoredSession, WaitForProfile: true);
         Account account;
-        try { account = await _api.GetAccountAsync(session, cancellationToken); }
+        try { account = await _api.GetAccountAsync(session, cancellationToken, includeAvatar: false); }
         catch (MusicException error) when (refreshedForRestore && error.Authentication)
         {
             // Music API rejects the access token. Only OAuth can reject the validated refresh grant.
@@ -331,12 +331,26 @@ public partial class MainWindow : Window
         FilterBox.IsEnabled = true;
         if (pendingSave is not null)
             TrySaveSession(session, pendingSave.ExpectedStoredSession);
-        RestorePlaybackState(account.Uid);
-        _ = RetryPlaybackRestoreAfterRecoveryAsync();
+        if (account.AvatarUri is null)
+            _ = LoadAccountAvatarAsync(session, account, _accountCts.Token);
+        var playbackRestore = RestoreSessionPlaybackAsync(account.Uid);
         ReloadLyricsAfterAccountChange(lyricsToReload);
         // Admit queue recovery first so automatic downloads wait for it while favorites can load.
         var downloadRestore = RestoreDownloadQueueAsync(account.Uid);
-        await Task.WhenAll(downloadRestore, RefreshLibraryAsync());
+        await Task.WhenAll(playbackRestore, downloadRestore, RefreshLibraryAsync());
+    }
+
+    private async Task LoadAccountAvatarAsync(Session session, Account account, CancellationToken token)
+    {
+        try
+        {
+            var avatar = await _api.GetOwnAvatarUriAsync(session, account.Uid, token);
+            // A newer activation can replace the profile even for the same UID.
+            if (avatar is null || _closed || token.IsCancellationRequested || !ReferenceEquals(_account, account)) return;
+            _account = account with { AvatarUri = avatar };
+            AccountText.DataContext = _account;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private async Task<Session> EnsureSessionAsync(CancellationToken cancellationToken)
@@ -479,17 +493,14 @@ public partial class MainWindow : Window
         if (!CanSelectWhileRemovingAudio(selected, requireExactOfflineVariant)) return;
         if (_section == "queue")
         {
-            if (queueIndex < 0 || queueIndex >= _queue.Count || !ReferenceEquals(_queue[queueIndex], selected)
-                || !_playbackQueue.SelectAt(queueIndex)) return;
+            await PlayQueueSelectionAsync(selected, queueIndex, requireExactOfflineVariant, localAdmission);
+            return;
         }
-        else
-        {
-            if (_activePlaylist is not null) UsePlaybackContextSelection();
-            var rows = _view.Cast<TrackRow>().ToArray();
-            if (viewIndex >= 0) _playbackQueue.SetItemsAt(rows, viewIndex);
-            else _playbackQueue.SetItems(rows, selected);
-            CapturePlaybackContext();
-        }
+        if (_activePlaylist is not null) UsePlaybackContextSelection();
+        var rows = _view.Cast<TrackRow>().ToArray();
+        if (viewIndex >= 0) _playbackQueue.SetItemsAt(rows, viewIndex);
+        else _playbackQueue.SetItems(rows, selected);
+        CapturePlaybackContext();
         await PlayTrackCoreAsync(selected, null, false, requireExactOfflineVariant: requireExactOfflineVariant, localAdmission: localAdmission);
     }
 
@@ -765,7 +776,7 @@ public partial class MainWindow : Window
             // Only a playable new queue supersedes a checkpoint we could not read.
             _playbackStateWriteBlocked = false;
             _playbackStateRestoreUnavailable = false;
-            SavePlaybackState();
+            QueuePlaybackStateSave(force: true);
         }
     }
 
@@ -811,7 +822,7 @@ public partial class MainWindow : Window
         if (_player.IsPlaying && _waveListening is null && _current is { } track
             && (_player.Duration <= TimeSpan.Zero || DisplayPosition(_player.Position) < _player.Duration))
             BeginWaveListening(track);
-        SavePlaybackState();
+        QueuePlaybackStateSave(force: true);
         SetWavePaused(!_player.IsPlaying);
         _diagnostics.Stage = _player.IsPlaying ? "playing" : "paused";
         if (_player.IsPlaying) _progressTimer.Start(); else _progressTimer.Stop();

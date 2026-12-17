@@ -103,7 +103,7 @@ public partial class MainWindow
             CancelPendingWavePlayback();
             _diagnostics.Stage = "paused";
             UpdateControls(); UpdateProgress();
-            SavePlaybackState();
+            QueuePlaybackStateSave(force: true);
             return;
         }
         var canceledAdvance = !_player.IsPlaying && PlaybackTransportActive || _waveStartCts is { IsCancellationRequested: false };
@@ -130,7 +130,7 @@ public partial class MainWindow
             }
             SeekSlider.Value = target;
             PositionText.Text = FormatTime(TimeSpan.FromSeconds(target));
-            UpdateLyrics(target); RefreshExpandedPlayer(); UpdateShellState(); SavePlaybackState();
+            UpdateLyrics(target); RefreshExpandedPlayer(); UpdateShellState(); QueuePlaybackStateSave(force: true);
         }
         finally
         {

@@ -278,6 +278,24 @@ internal sealed class DownloadQueueStore
 
     private CheckpointWitness? _knownCheckpoint;
 
+    internal bool HasUnchangedCheckpoint(string accountUid)
+    {
+        lock (_state)
+        {
+            if (_knownCheckpoint is not { } known || known.AccountUid != accountUid) return false;
+            try
+            {
+                using var parents = UninstallPathGuard.HoldAncestors(_path);
+                using var handle = parents.Complete ? GuardedStoreFile.OpenForRead(_path) : null;
+                if (handle is null || RandomAccess.GetLength(handle) != known.File.Length) return false;
+                using var stream = new FileStream(handle, FileAccess.Read);
+                return Convert.ToHexString(SHA256.HashData(stream)) == known.Hash;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
+            { return false; }
+        }
+    }
+
     private void RememberCheckpoint(string accountUid, SafeFileHandle handle, ReadOnlySpan<byte> bytes)
         => _knownCheckpoint = ObserveCheckpoint(accountUid, handle, bytes);
 

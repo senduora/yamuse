@@ -59,6 +59,8 @@ internal sealed class PlaybackStateStore
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         MaxDepth = 16
     };
+    private static readonly JsonSerializerOptions CheckpointWriter = new(Json) { Converters = { new EncodedTracksWriter() } };
+    private EncodedTracks? _encodedTracks;
     private readonly string _path;
     private readonly object _gate;
     private (string AccountUid, FileSecurityPreservation.FileRevision File, string Hash)? _knownSnapshot;
@@ -104,45 +106,66 @@ internal sealed class PlaybackStateStore
     }
 
     public void Save(PlaybackSnapshot snapshot)
-        => SaveCore(snapshot, null);
+        => SaveCore(snapshot, verifyExisting: false);
 
     internal void SaveVerifiedCheckpoint(PlaybackSnapshot snapshot)
-        => SaveCore(snapshot, null, verifyExisting: true);
+        => SaveCore(snapshot, verifyExisting: true);
 
     internal Task SaveInBackgroundAsync(PlaybackSnapshot snapshot)
     {
         var frozen = Copy(snapshot);
-        long revision;
-        lock (_gate) revision = Revisions.GetOrAdd(_path, 0);
-        return Task.Run(() => SaveCore(frozen, revision));
+        // Admission must never wait on a file read/write in the UI thread.
+        // SaveFrozen still checks this revision under the gate before publishing.
+        var revision = Revisions.GetOrAdd(_path, 0);
+        return Task.Run(() => SaveFrozen(frozen, revision, verifyExisting: false));
     }
 
-    private void SaveCore(PlaybackSnapshot snapshot, long? expectedRevision, bool verifyExisting = false)
+    private void SaveCore(PlaybackSnapshot snapshot, bool verifyExisting)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         Validate(snapshot);
-        // Freeze caller-owned collections before serialization and validate that
-        // exact copy. Nothing can mutate a persisted queue occurrence in flight.
-        var frozen = Copy(snapshot);
+        SaveFrozen(Copy(snapshot), null, verifyExisting);
+    }
+
+    private void SaveFrozen(PlaybackSnapshot frozen, long? expectedRevision, bool verifyExisting)
+    {
+        // Both callers own a deep copy. Validate and serialize that exact
+        // copy once, keeping the stream alive through the atomic publication.
         Validate(frozen);
-        using var serialized = new BoundedJsonStream();
-        try { JsonSerializer.Serialize(serialized, frozen, Json); }
+        var encoded = Volatile.Read(ref _encodedTracks);
+        if (encoded is not null && !encoded.Matches(frozen)) encoded = null;
+        using var serialized = new BoundedJsonStream(encoded is null ? 0 : Math.Min(MaximumBytes, encoded.Bytes.Length + 4096));
+        try
+        {
+            if (encoded is null && expectedRevision.HasValue && frozen.Tracks.Count >= 512)
+            {
+                // Encode only the track array, using the normal size bound. The
+                // timestamp, position, occurrence and options are always new.
+                JsonSerializer.Serialize(serialized, frozen.Tracks, Json);
+                encoded = new(frozen.AccountUid, frozen.Tracks.ToArray(), serialized.ToArray());
+                serialized.SetLength(0);
+            }
+            if (encoded is null) JsonSerializer.Serialize(serialized, frozen, Json);
+            else JsonSerializer.Serialize(serialized, frozen with { Tracks = encoded }, CheckpointWriter);
+        }
         catch (JsonException) when (serialized.LimitExceeded && frozen.Tracks.Any(track => track.CoverUri is not null))
         {
             // Optional artwork must fit around the queue and resume position.
+            encoded = null;
             serialized.SetLength(0);
             JsonSerializer.Serialize(serialized, frozen with
             {
                 Tracks = frozen.Tracks.Select(track => track with { CoverUri = null }).ToArray()
             }, Json);
         }
-        var bytes = serialized.ToArray();
+        var bytes = serialized.GetBuffer().AsMemory(0, checked((int)serialized.Length));
         lock (_gate)
         {
             var revision = Revisions.GetOrAdd(_path, 0);
             if (expectedRevision.HasValue && expectedRevision.Value != revision) return;
             try { WriteAtomic(frozen.AccountUid, bytes, verifyExisting); }
             catch (Win32Exception error) { throw new IOException("Не удалось сохранить состояние воспроизведения.", error); }
+            Volatile.Write(ref _encodedTracks, encoded);
             Revisions[_path] = revision + 1;
         }
     }
@@ -156,6 +179,7 @@ internal sealed class PlaybackStateStore
         lock (_gate)
         {
             var revision = Revisions.AddOrUpdate(_path, 1, (_, value) => value + 1);
+            Volatile.Write(ref _encodedTracks, null);
             var known = _knownSnapshot;
             if (known?.AccountUid != accountUid) known = null;
             pending = new(revision, accountUid, known?.File, known?.Hash);
@@ -244,12 +268,12 @@ internal sealed class PlaybackStateStore
         return true;
     }
 
-    private void WriteAtomic(string accountUid, byte[] bytes, bool verifyExisting)
+    private void WriteAtomic(string accountUid, ReadOnlyMemory<byte> bytes, bool verifyExisting)
     {
         using var transaction = GuardedStoreFile.BeginWrite(_path);
         if (verifyExisting && transaction.Exists)
             _ = ReadSnapshot(transaction.ReadExisting(MaximumBytes) ?? throw new JsonException());
-        transaction.Write(bytes, onPublished: handle => RememberSnapshotFile(accountUid, handle, bytes));
+        transaction.Write(bytes.Span, onPublished: handle => RememberSnapshotFile(accountUid, handle, bytes.Span));
     }
 
     private void RememberSnapshotFile(string accountUid, SafeFileHandle handle, ReadOnlySpan<byte> bytes)
@@ -322,30 +346,39 @@ internal sealed class PlaybackStateStore
     }
 
     public static RestoredPlaybackQueue RestoreQueue(PlaybackSnapshot snapshot, OfflineLibrary offline, bool localOnly = false)
+        => RestoreQueueCore(snapshot, offline, localOnly, background: false, default);
+
+    internal static RestoredPlaybackQueue RestoreQueueCore(PlaybackSnapshot snapshot, OfflineLibrary offline, bool localOnly,
+        bool background, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(snapshot); ArgumentNullException.ThrowIfNull(offline);
         Validate(snapshot);
         if (snapshot.Tracks.Count == 0) return new([], -1, 0);
+        var lookup = offline.CaptureCheckpointLookup(out var indexed);
+        // Resolve independent file metadata against one validated index. Each
+        // worker owns one array position, so duplicate occurrences stay distinct.
+        TrackRow?[]? prepared = null;
+        if (background && !localOnly && indexed > 0 && snapshot.Tracks.Count >= 512 && Environment.ProcessorCount > 1)
+        {
+            prepared = new TrackRow?[snapshot.Tracks.Count];
+            var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount), CancellationToken = token };
+            try { Parallel.For(0, prepared.Length, options, i => prepared[i] = Resolve(i, i + 1)); }
+            catch (AggregateException error) when (error.InnerExceptions.All(e => e is IOException or UnauthorizedAccessException
+                or Win32Exception or MusicException or JsonException))
+            {
+                // Preserve the existing storage failure and retry handling.
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerExceptions[0]);
+            }
+        }
         var rows = new List<TrackRow>(snapshot.Tracks.Count);
         var mappedIndices = snapshot.PlayNextIndices is { Count: > 0 }
             ? Enumerable.Repeat(-1, snapshot.Tracks.Count).ToArray() : null;
         var currentIndex = -1;
-        var lookup = offline.CaptureCheckpointLookup();
         for (var i = 0; i < snapshot.Tracks.Count; i++)
         {
-            var metadata = snapshot.Tracks[i];
-            var probe = ToRow(metadata, rows.Count + 1, available: metadata.Available);
-            // Only the library's validated index can supply a local path. The
-            // snapshot has no path field and cannot open an arbitrary file.
-            var (local, exactQuality, offlineCover) = lookup(probe);
-            if (localOnly && local is null) continue;
-            var selected = exactQuality ? local : null;
-            var row = ToRow(metadata, rows.Count + 1, available: !localOnly && metadata.Available,
-                selected is null ? null : offline.ResolvePath(selected.FileName),
-                selected is null ? null : OfflineLibrary.QualityLabel(selected).Replace("-MP4", ""), offlineCover,
-                metadata.OfflineOnly && metadata.LocalSourceRequestId is not null && metadata.LocalSourceCodec is not null
-                    && metadata.LocalSourceBitrate is not null && metadata.LocalSourceSha256 is null ? selected?.Sha256 : null);
-            row.HasOfflineQueueVariant = metadata.OfflineOnly && local is not null && selected is null;
+            token.ThrowIfCancellationRequested();
+            var row = prepared is null ? Resolve(i, rows.Count + 1) : prepared[i];
+            if (row is null) continue;
             if (i == snapshot.CurrentIndex) currentIndex = rows.Count;
             if (mappedIndices is not null) mappedIndices[i] = rows.Count;
             rows.Add(row);
@@ -356,6 +389,25 @@ internal sealed class PlaybackStateStore
         return new(Array.AsReadOnly(rows.ToArray()), currentIndex,
             currentIndex < 0 ? 0 : ClampPosition(snapshot.PositionSeconds, positionDurationMs ?? rows[currentIndex].DurationMs),
             priorities, positionDurationMs);
+
+        TrackRow? Resolve(int i, int number)
+        {
+            var metadata = snapshot.Tracks[i];
+            var probe = ToRow(metadata, number, available: metadata.Available);
+            // Only the library's validated index can supply a local path. The
+            // snapshot has no path field and cannot open an arbitrary file.
+            var (local, exactQuality, offlineCover) = lookup(probe);
+            if (localOnly && local is null) return null;
+            if (local is null && offlineCover is null) return probe;
+            var selected = exactQuality ? local : null;
+            var row = ToRow(metadata, number, available: !localOnly && metadata.Available,
+                selected is null ? null : offline.ResolvePath(selected.FileName),
+                selected is null ? null : OfflineLibrary.QualityLabel(selected).Replace("-MP4", ""), offlineCover,
+                metadata.OfflineOnly && metadata.LocalSourceRequestId is not null && metadata.LocalSourceCodec is not null
+                    && metadata.LocalSourceBitrate is not null && metadata.LocalSourceSha256 is null ? selected?.Sha256 : null);
+            row.HasOfflineQueueVariant = metadata.OfflineOnly && local is not null && selected is null;
+            return row;
+        }
     }
 
     internal static double ClampPosition(double seconds, long durationMs)
@@ -384,8 +436,9 @@ internal sealed class PlaybackStateStore
             LocalPath = track.OfflineOnly && track.LocalSourceRequestId is not null ? path : null,
             LocalQuality = track.OfflineOnly && track.LocalSourceRequestId is not null ? quality : null
         };
+    // ArtistReference is an immutable record. Only the owning array needs isolation.
     private static IReadOnlyList<ArtistReference> CopyArtists(IReadOnlyList<ArtistReference> artists)
-        => Array.AsReadOnly(artists.Select(artist => new ArtistReference(artist.Id, artist.Name)).ToArray());
+        => Array.AsReadOnly(artists.ToArray());
     private static PlaybackSnapshot Copy(PlaybackSnapshot snapshot)
         => snapshot with
         {
@@ -469,7 +522,42 @@ internal sealed class PlaybackStateStore
         return true;
     }
 
-    private sealed class BoundedJsonStream : MemoryStream
+    // A single immutable array from this store's last successful checkpoint.
+    // Compare every record field, including the contents of the nested list.
+    private sealed class EncodedTracks(string accountUid, PlaybackTrackState[] tracks, byte[] bytes)
+        : System.Collections.ObjectModel.ReadOnlyCollection<PlaybackTrackState>(tracks)
+    {
+        internal ReadOnlyMemory<byte> Bytes { get; } = bytes;
+
+        internal bool Matches(PlaybackSnapshot snapshot)
+        {
+            if (snapshot.AccountUid != accountUid || snapshot.Tracks.Count != Count) return false;
+            for (var i = 0; i < Count; i++)
+            {
+                var before = this[i];
+                var now = snapshot.Tracks[i];
+                if (before with { Artists = now.Artists } != now || !before.Artists.SequenceEqual(now.Artists))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    private sealed class EncodedTracksWriter : JsonConverter<IReadOnlyList<PlaybackTrackState>>
+    {
+        public override void Write(Utf8JsonWriter writer, IReadOnlyList<PlaybackTrackState> value, JsonSerializerOptions options)
+        {
+            // Only this process's own JsonSerializer output can reach this writer.
+            // Files from disk always go through the regular reader and validation.
+            if (value is not EncodedTracks encoded) throw new JsonException();
+            writer.WriteRawValue(encoded.Bytes.Span, skipInputValidation: true);
+        }
+
+        public override IReadOnlyList<PlaybackTrackState> Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class BoundedJsonStream(int capacity) : MemoryStream(capacity)
     {
         public bool LimitExceeded { get; private set; }
         public override void Write(byte[] buffer, int offset, int count)

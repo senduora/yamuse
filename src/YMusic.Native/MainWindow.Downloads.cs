@@ -34,6 +34,7 @@ public partial class MainWindow
     private bool _clearOfflineConfirmationPending;
     private bool _favoritesSnapshotReady;
     private PlaylistDetails? _activeAutoFavorites;
+    private OfflineLibrary.AutoFavoritesFiles? _completedAutoFavorites;
     private PlaylistDetails? _pendingAutoFavorites;
     private readonly Dictionary<string, TrackRow> _pendingConfirmedFavorites = new(StringComparer.Ordinal);
     private readonly HashSet<string> _deletedUntilFavoritesRefresh = new(StringComparer.Ordinal);
@@ -228,6 +229,9 @@ public partial class MainWindow
         var rememberPlaylist = automaticFavoritesSnapshot is not null || !_downloadQueuePlaylistHistoryOnly;
         _activeAutoFavorites = automatic && !retryFailed && resumeEntries is null && rememberPlaylist
             && selected.Length == _downloadQueue.Entries.Count ? playlist : null;
+        _completedAutoFavorites = null;
+        var automaticFiles = _activeAutoFavorites is { Owner: LocalFavoritesOwner, Kind: LocalFavoritesKind }
+            && ReferenceEquals(_activeAutoFavorites, _downloadQueuePlaylist) ? new OfflineLibrary.AutoFavoritesFiles() : null;
         var playlistQuality = automaticFavoritesSnapshot is null ? quality : favoritesQuality;
         var accountGeneration = _downloadQueueAccountGeneration;
         var accountUid = _downloadQueueAccountUid;
@@ -386,6 +390,11 @@ public partial class MainWindow
                     }
                 }
                 var refreshBatchCopies = CanRefreshBatchCopies();
+                if (automaticFiles is not null && refreshBatchCopies && !cts.IsCancellationRequested
+                    && automaticFiles.VerifiedTracks == selected.Length && selected.Length > 0
+                    && initialRejectionVersion == _offline.DownloadVerificationRejectionVersion
+                    && selected.All(entry => entry.State == DownloadEntryState.Completed))
+                    _completedAutoFavorites = automaticFiles;
                 if (ReferenceEquals(_downloadCts, cts))
                 {
                     _downloadCts = null; _downloadTask = null; _downloadIsAutomatic = false;
@@ -433,7 +442,11 @@ public partial class MainWindow
                     }).ToArray();
                     var missing = new List<DownloadEntry>();
                     OfflineLibrary.VerifiedDownloadBatch verified;
-                    try { verified = await Task.Run(() => _offline.HoldDownloadCacheBatchAsync(requests, cts.Token), cts.Token); }
+                    try
+                    {
+                        verified = await Task.Run(() => _offline.HoldDownloadCacheBatchAsync(requests, cts.Token,
+                            automaticFiles: automaticFiles), cts.Token);
+                    }
                     catch (IOException error)
                     {
                         foreach (var item in entries) await ProcessEntryAsync(item, checkedCache: true, new(null, error));
@@ -609,6 +622,55 @@ public partial class MainWindow
         _pendingConfirmedFavorites[row.Id] = row;
         TryStartPendingAutoFavorites();
     }
+    private bool TryRecheckCompletedAutoFavorites()
+    {
+        if (_completedAutoFavorites is not { } files || _account is not { } account) return false;
+        var revision = _downloadQueueAdmissionRevision;
+        var store = _downloadQueueStore;
+        var token = _accountCts.Token;
+        bool Current() => !_closed && !token.IsCancellationRequested && ReferenceEquals(files, _completedAutoFavorites)
+            && revision == _downloadQueueAdmissionRevision && store == _downloadQueueStore
+            && _autoFavoritesEnabled && _favoritesSnapshotReady && _downloadCts is null && !_downloadsAutoSuspended
+            && !_offlineMaintenance && !SessionWriteAdmissionClosed && DownloadQueueBelongsToActiveAccount
+            && _downloadQueueAutomatic && _downloadQueueQuality == SelectedQuality && !_downloadQueue.Suspended
+            && _pendingAutoFavorites is null && _pendingConfirmedFavorites.Count == 0 && _downloadUnlikeTotal == 0
+            && _deletedUntilFavoritesRefresh.Count == 0 && _deletedUntilConfirmedLike.Count == 0
+            && !DownloadQueueRestorePending && !DownloadQueueRestoreCanRetry && !DownloadCheckpointBlocksAutomaticWork
+            && (store is null || CanPersistDownloadQueue && !_downloadPersistenceDirty)
+            && _downloadQueuePlaylist is { } snapshot && snapshot.Tracks.SequenceEqual(_favoritesCache)
+            && _downloadQueue.Entries.Count == files.VerifiedTracks
+            && _downloadQueue.Entries.All(entry => entry.State == DownloadEntryState.Completed);
+        if (!Current()) return false;
+        // The list is already usable. Publish a single pending disk check to
+        // the same waiters as downloads without admitting a transfer or write.
+        if (_downloadTask is not null) return true;
+        Task? check = null;
+        _downloadTask = check = RecheckAsync();
+        return true;
+
+        async Task RecheckAsync()
+        {
+            await Task.Yield();
+            try
+            {
+                if (!ReferenceEquals(check, _downloadTask) || !Current()) return;
+                var unchanged = await Task.Run(() => (store is null || store.HasUnchangedCheckpoint(account.Uid))
+                    && files.Unchanged(_offline, token), token);
+                if (!unchanged && ReferenceEquals(check, _downloadTask) && Current())
+                {
+                    _completedAutoFavorites = null;
+                    ScheduleAutoFavoritesDownloads();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                // A manual command or a full verification can now own this slot.
+                if (ReferenceEquals(check, _downloadTask)) _downloadTask = null;
+            }
+        }
+    }
+
     private void ScheduleAutoFavoritesDownloads() => ScheduleAutoFavoritesFromSnapshot(collectionRefreshed: true);
     private void ScheduleAutoFavoritesFromSnapshot(bool collectionRefreshed)
     {
@@ -724,6 +786,7 @@ public partial class MainWindow
             return;
         }
         _autoFavoritesEnabled = enabled;
+        _completedAutoFavorites = null;
         if (_autoFavoritesEnabled)
         {
             SetStatus($"Автоскачивание включено. Избранное скачивается после загрузки списка, до {_concurrentDownloads} треков одновременно.");
@@ -936,6 +999,7 @@ public partial class MainWindow
     }
     private void ApplyAutoFavoritesPreference(bool enabled)
     {
+        _completedAutoFavorites = null;
         _autoFavoritesEnabled = enabled;
         var preferencesReady = _preferencesReady;
         var settingsInitializing = _settingsInitializing;

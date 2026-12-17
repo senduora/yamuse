@@ -119,7 +119,7 @@ public partial class MainWindow
                 if (_current is not null) _current.IsPlaying = false;
                 HighlightTrack(null);
                 _diagnostics.Stage = "stopped"; SetStatus("Воспроизведение остановлено");
-                SavePlaybackState();
+                QueuePlaybackStateSave(force: true);
                 UpdateControls(); UpdateProgress(); break;
         }
     }
@@ -133,7 +133,7 @@ public partial class MainWindow
             _restoredPlaybackSeconds = 0;
             _pendingSeek = null;
             UpdateControls(); UpdateProgress();
-            SavePlaybackState();
+            QueuePlaybackStateSave(force: true);
         }
         else CommitSeek(0);
         return Task.CompletedTask;

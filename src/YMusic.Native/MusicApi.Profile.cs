@@ -7,7 +7,7 @@ internal sealed partial class MusicApi
 {
     // Official desktop 5.124.1 AccountResource.about(): account/about returns uid and avatarId.
     // Avatar is optional. Only the account confirmed by account/status may supply its portrait.
-    private async Task<string?> GetOwnAvatarUriAsync(Session session, string expectedUid, CancellationToken cancellationToken)
+    internal async Task<string?> GetOwnAvatarUriAsync(Session session, string expectedUid, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(4));

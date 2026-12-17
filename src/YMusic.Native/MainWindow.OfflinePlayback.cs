@@ -71,29 +71,42 @@ public partial class MainWindow
 
     private LocalAudioSource? RefreshLocalPlaybackSource(TrackRow track, bool requireExactOfflineVariant = false)
     {
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
+        return RefreshPlaybackCandidate(track, requireExactOfflineVariant, ref lookup);
+    }
+
+    private LocalAudioSource? RefreshPlaybackCandidate(TrackRow track, bool requireExactOfflineVariant,
+        ref OfflineLibrary.PlaybackLookup lookup)
+    {
         var checks = CurrentOfflineDownloadChecks;
         var exact = requireExactOfflineVariant && track.IsOfflineLibraryRow;
-        var source = _offline.ResolvePlaybackSource(track, requireExactOfflineVariant);
+        var source = lookup.Resolve(track, requireExactOfflineVariant);
         // The badge belongs to the row's exact version, even when resuming an
         // existing occurrence can retry an indexed candidate under a held handle.
         var exactSource = track.IsOfflineLibraryRow && !requireExactOfflineVariant
-            ? _offline.ApplyOfflineCopyCheck(track, _offline.ResolvePlaybackSource(track, requireExactOfflineVariant: true), checks, allowAlternate: false)
-            : _offline.ApplyOfflineCopyCheck(track, source, checks, allowAlternate: !exact);
+            ? lookup.Check(track, lookup.Resolve(track, requireExactOfflineVariant: true), checks, allowAlternate: false)
+            : lookup.Check(track, source, checks, allowAlternate: !exact);
         var indexed = exactSource is { Bytes: not null } ? exactSource : null;
         var queueVariant = (track.IsOfflineLibraryRow || !track.Available) && indexed is null
-            && (exact ? _offline.ResolvePlaybackSource(track) : source) is { Bytes: not null };
+            && (exact ? lookup.Resolve(track) : source) is { Bytes: not null };
         ApplyOfflineMarks([new(track, indexed?.Path, indexed?.Quality, queueVariant)]);
         return source;
     }
 
     private bool CanNavigateToTrack(TrackRow track, bool requireExactOfflineVariant = false)
     {
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
+        return CanNavigateToCandidate(track, requireExactOfflineVariant, ref lookup);
+    }
+
+    private bool CanNavigateToCandidate(TrackRow track, bool requireExactOfflineVariant, ref OfflineLibrary.PlaybackLookup lookup)
+    {
         if (requireExactOfflineVariant && track.IsOfflineLibraryRow)
-            return RefreshLocalPlaybackSource(track, requireExactOfflineVariant: true) is not null && track.CanPlay;
+            return RefreshPlaybackCandidate(track, true, ref lookup) is not null && track.CanPlay;
         var canResumeOffline = !requireExactOfflineVariant && track.IsOfflineLibraryRow && ReferenceEquals(track, _playbackQueue.Current);
         if (!(requireExactOfflineVariant ? track.CanPlay : track.CanPlayInQueue) && !canResumeOffline) return false;
         if (track.Available && !track.IsOfflineLibraryRow) return true;
-        return RefreshLocalPlaybackSource(track, requireExactOfflineVariant) is not null
+        return RefreshPlaybackCandidate(track, requireExactOfflineVariant, ref lookup) is not null
             && ((requireExactOfflineVariant ? track.CanPlay : track.CanPlayInQueue) || canResumeOffline);
     }
 
@@ -144,18 +157,20 @@ public partial class MainWindow
     {
         // Updating a stale local mark makes the same queue search skip it
         // without consuming an occurrence or adding it to navigation history.
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
         while (_playbackQueue.PeekNext(naturalEnd, excluded) is { } next)
         {
-            if (CanNavigateToTrack(next)) return next;
+            if (CanNavigateToCandidate(next, false, ref lookup)) return next;
         }
         return null;
     }
 
     private TrackRow? PeekPlayablePrevious()
     {
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
         while (_playbackQueue.PeekPrevious() is { } previous)
         {
-            if (CanNavigateToTrack(previous)) return previous;
+            if (CanNavigateToCandidate(previous, false, ref lookup)) return previous;
             // Playback can restart the current occurrence only when it still has a source.
             // Stop probing if a failed source check did not invalidate the queue mark.
             if (ReferenceEquals(previous, _playbackQueue.Current) || previous.CanPlayInQueue) break;

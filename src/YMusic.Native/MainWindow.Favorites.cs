@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -33,6 +34,7 @@ public partial class MainWindow
         _favoritesCacheRead = _favoritesCacheComplete = false;
         _favoritesRefreshFailed = false;
         _favoritesSnapshotReady = false;
+        _completedAutoFavorites = null;
         _verifiedFavoritesGeneration = null;
         _favoritesMetadataSavedUtc = default;
         _favoritesLikeRevision++;
@@ -218,7 +220,7 @@ public partial class MainWindow
                 .Select((row, index) => FavoriteNumber(row!, index + 1)).ToArray();
             var unconfirmed = complete.Count(row => !row.HasTrackMetadata && rejectedMetadata.Contains(row.RequestId));
             if (unconfirmed > 0 && !complete.Any(row => row.HasTrackMetadata)) throw new MusicApi.TrackMetadataException();
-            if (!reuse || metadata.Count == 0) _favoritesMetadataSavedUtc = DateTimeOffset.UtcNow;
+            if (!reuse || !hasSnapshot || metadata.Count == 0 && complete.Length > 0) _favoritesMetadataSavedUtc = DateTimeOffset.UtcNow;
             // A cold page can miss the completion refresh while its rows have
             // not yet been appended. Revalidate once the whole view is present.
             PublishFavoritesSnapshot(complete, recheckMarks: !hasSnapshot && initialMarks != OfflineMarksVersion);
@@ -236,7 +238,7 @@ public partial class MainWindow
             if (_section == "favorites") PlaybackContextViewShown();
             // Membership and order are verified. An unresolved edition stays unavailable
             // for audio and is retried on the next refresh, like an omitted track.
-            ScheduleAutoFavoritesDownloads();
+            if (refreshMetadata || !TryRecheckCompletedAutoFavorites()) ScheduleAutoFavoritesDownloads();
 
             async Task<IReadOnlyList<TrackRow>> ReadMetadataAsync(LikedId[] batch, bool recovering = false)
             {
@@ -403,8 +405,22 @@ public partial class MainWindow
         _updatingTrackRows = true;
         try
         {
-            using (_view.DeferRefresh()) _tracks.ReplaceAll(rows);
-            foreach (var row in rows) if (selected.Contains(row.RequestId) && _view.Contains(row)) TracksList.SelectedItems.Add(row);
+            // SetSelectedItems resolves virtualized rows in view order. Select
+            // against the filtered source first so the leading item and manual
+            // download order survive a sort. WPF retains the same row objects.
+            var view = (ListCollectionView)_view;
+            var sort = selected.Count > 1 ? view.CustomSort : null;
+            try
+            {
+                using (view.DeferRefresh())
+                {
+                    if (sort is not null) view.CustomSort = null;
+                    _tracks.ReplaceAll(rows);
+                }
+                if (selected.Count > 0)
+                    TracksList.ReplaceSelection(view.Cast<TrackRow>().Where(row => selected.Contains(row.RequestId)));
+            }
+            finally { if (sort is not null) view.CustomSort = sort; }
             TracksList.UpdateLayout();
             scroll?.ScrollToVerticalOffset(offset);
         }
@@ -427,24 +443,19 @@ public partial class MainWindow
     {
         if (SessionWriteAdmissionClosed || _favoritesStore is null
             || !_favoritesCacheComplete || _favoritesAccountUid != _account?.Uid || _account is null) return;
-        try
+        var uid = _account.Uid;
+        var generation = _accountGeneration;
+        var store = _favoritesStore;
+        var save = SaveAsync();
+        _favoritesCacheSaveTask = _favoritesCacheSaveTask is { IsCompleted: false } previous
+            ? Task.WhenAll(previous, save) : save;
+        async Task SaveAsync()
         {
-            var uid = _account.Uid;
-            var generation = _accountGeneration;
-            var store = _favoritesStore;
-            var snapshot = FavoritesCacheStore.Capture(uid, _favoritesCache, _favoritesMetadataSavedUtc);
-            var save = SaveAsync();
-            _favoritesCacheSaveTask = _favoritesCacheSaveTask is { IsCompleted: false } previous
-                ? Task.WhenAll(previous, save) : save;
-            async Task SaveAsync()
-            {
-                try { await store.SaveInBackgroundAsync(snapshot); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or System.Text.Json.JsonException)
-                { if (!_closed && _account?.Uid == uid && _accountGeneration == generation) _diagnostics.LastErrorType = "FavoritesCacheSave:" + error.GetType().Name; }
-            }
+            try { await store.SaveRowsInBackgroundAsync(uid, _favoritesCache, _favoritesMetadataSavedUtc); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or System.Text.Json.JsonException
+                or System.ComponentModel.Win32Exception or System.Security.Cryptography.CryptographicException)
+            { if (!_closed && _account?.Uid == uid && _accountGeneration == generation) _diagnostics.LastErrorType = "FavoritesCacheSave:" + error.GetType().Name; }
         }
-        catch (Exception error) when (error is IOException or ArgumentException or System.Text.Json.JsonException)
-        { _diagnostics.LastErrorType = "FavoritesCacheSave:" + error.GetType().Name; }
     }
 
     private Task DrainFavoritesCacheWritesAsync() => _favoritesCacheSaveTask ?? Task.CompletedTask;

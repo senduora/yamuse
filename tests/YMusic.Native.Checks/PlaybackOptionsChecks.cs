@@ -1130,9 +1130,11 @@ internal static partial class Program
                     if (action == "seek-stop")
                     {
                         var stopStore = checkpoint ?? throw new InvalidOperationException("missing Stop checkpoint fixture");
+                        await PlaybackOptionsWaitForCheckpoint(w);
                         Assert(windows.HandlesMediaKeys && stopStore.Load(checkpointUid)?.PositionSeconds == timecode,
                             "fixture did not preserve the timecode and the pre-Stop session");
                         await Dispatch(Windows.Media.SystemMediaTransportControlsButton.Stop);
+                        await PlaybackOptionsWaitForCheckpoint(w);
                         Assert(!windows.HandlesMediaKeys && !f.Player.HasSource && q.CurrentOccurrenceToken == occurrence
                             && stopStore.Load(checkpointUid)?.PositionSeconds == 0
                             && Control<TextBlock>(w, "PositionText").Text == "0:00"
@@ -1149,6 +1151,7 @@ internal static partial class Program
                         Assert(windows.HandlesMediaKeys && !f.Player.HasSource, "paused exact occurrence vanished from the media gateway");
                         if (seek)
                         {
+                            await PlaybackOptionsWaitForCheckpoint(w);
                             var saved = checkpoint?.Load(checkpointUid);
                             Assert(PlaybackOptionsField<double?>(w, "_restoredPlaybackSeconds") == timecode
                                 && saved is { CurrentIndex: 1 } && saved.PositionSeconds == timecode
@@ -1995,9 +1998,14 @@ internal static partial class Program
                 && ReferenceEquals(queue.Current, next) && queue.CurrentOccurrenceToken == occurrence,
                 "fixture did not promote the exact prepared occurrence before held readiness");
             var committedListening = PlaybackOptionsField<object?>(f.Window, "_waveListening");
-            Assert(committedListening is not null && Control<TextBlock>(f.Window, "QualityText").Text == "Офлайн · QA prepared PCM B"
-                && state.Load("qa-promoted-account")?.CurrentIndex == 1,
+            Assert(committedListening is not null && Control<TextBlock>(f.Window, "QualityText").Text == "Офлайн · QA prepared PCM B",
                 "live promotion did not commit B metadata/lifecycle before routing");
+            // The transport commits immediately, while its checkpoint is asynchronous.
+            // Keep output readiness held until the exact promoted row is durable.
+            await PlaybackOptionsWaitForCheckpoint(f.Window);
+            Assert(!advance.IsCompleted && !switching.IsCompleted
+                && state.Load("qa-promoted-account") is { CurrentIndex: 1 } committed && committed.Tracks[1].Id == next.Id,
+                "live promotion did not persist B before routing");
             f.Window.SetSleepTimer(SleepTimerMode.AfterCurrentTrack);
             await Call(f.Window, "TogglePlaybackAsync");
             Assert(!f.Player.IsPlaying, "Pause ignored the already playing promoted source during readiness");
@@ -2010,6 +2018,7 @@ internal static partial class Program
             Assert(listening is not null, "paused finalization skipped B listening lifecycle");
             var listeningTrack = (TrackRow)listening!.GetType().GetProperty("Track")!.GetValue(listening)!;
             var listeningClock = (System.Diagnostics.Stopwatch)listening.GetType().GetProperty("Clock")!.GetValue(listening)!;
+            await PlaybackOptionsWaitForCheckpoint(f.Window);
             var saved = state.Load("qa-promoted-account");
             Assert(!f.Player.IsPlaying && ReferenceEquals(queue.Current, next) && queue.CurrentOccurrenceToken == occurrence
                 && PlaybackOptionsField<Diagnostics>(f.Window, "_diagnostics").Stage == "paused"
@@ -2149,6 +2158,7 @@ internal static partial class Program
                         && Control<TextBlock>(f.Window, "QualityText").Text == "", name + ": aborted unopened source acquired a lifecycle or started late");
                     return;
                 }
+                await PlaybackOptionsWaitForCheckpoint(f.Window);
                 Assert(listening is not null && ReferenceEquals(PlaybackOptionsField<object?>(f.Window, "_waveListening"), listening)
                     && Control<TextBlock>(f.Window, "QualityText").Text == "Офлайн · QA matrix PCM B"
                     && state.Load("qa-pause-account") is { CurrentIndex: 1 } saved && saved.Tracks[1].Id == next.Id,
@@ -2274,6 +2284,9 @@ internal static partial class Program
         } } }));
     private static object? PlaybackOptionsInvoke(object value, string name, params object?[] args)
         => value.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(value, args);
+    private static Task PlaybackOptionsWaitForCheckpoint(MainWindow window)
+        => (PlaybackOptionsField<Task?>(window, "_playbackStateWriteTask") ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(5));
+
     private static T PlaybackOptionsField<T>(object value, string name)
         => (T)value.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(value)!;
     private static void PlaybackOptionsSet(object value, string name, object? next)

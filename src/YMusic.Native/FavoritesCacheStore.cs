@@ -35,6 +35,8 @@ internal sealed class FavoritesCacheStore
     private readonly string _directory;
     private readonly Func<Action, Task> _schedule;
     private readonly Action? _beforeCommit;
+    private sealed record PublishedSnapshot(FavoritesCacheSnapshot Snapshot, int Length, byte[] Digest);
+    private PublishedSnapshot? _published;
 
     internal FavoritesCacheStore(string directory) : this(directory, action => Task.Run(action)) { }
 
@@ -70,8 +72,10 @@ internal sealed class FavoritesCacheStore
                 if (GuardedStoreFile.ReadFromHandle(handle, MaximumBytes) is not { } bytes)
                     return (FavoritesCacheReadStatus.Invalid, null);
                 var snapshot = ReadSnapshot(bytes, Json);
-                return snapshot.AccountHash == hash ? (FavoritesCacheReadStatus.Loaded, Copy(snapshot))
-                    : (FavoritesCacheReadStatus.Invalid, null);
+                if (snapshot.AccountHash != hash) return (FavoritesCacheReadStatus.Invalid, null);
+                var frozen = Copy(snapshot);
+                Volatile.Write(ref _published, new(frozen, bytes.Length, SHA256.HashData(bytes)));
+                return (FavoritesCacheReadStatus.Loaded, frozen);
             }
             catch (JsonException) { return (FavoritesCacheReadStatus.Invalid, null); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
@@ -103,6 +107,50 @@ internal sealed class FavoritesCacheStore
         Validate(snapshot);
         var frozen = Copy(snapshot);
         Validate(frozen);
+        return ScheduleSave(frozen, null);
+    }
+
+    internal Task SaveRowsInBackgroundAsync(string accountUid, IReadOnlyList<TrackRow> rows, DateTimeOffset savedUtc)
+    {
+        // Only immutable, validated metadata crosses the dispatcher boundary.
+        // Even an identical snapshot takes a revision so it supersedes older work.
+        var known = Volatile.Read(ref _published);
+        if (known is not null && known.Snapshot.AccountHash == AccountHash(accountUid)
+            && known.Snapshot.SavedUtc == savedUtc && Matches(known.Snapshot.Tracks, rows))
+            return ScheduleSave(known.Snapshot, known);
+        return ScheduleSave(Capture(accountUid, rows, savedUtc), null);
+    }
+
+    private static bool Matches(IReadOnlyList<FavoritesTrackMetadata> saved, IReadOnlyList<TrackRow> rows)
+    {
+        if (saved.Count != rows.Count) return false;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var old = saved[i];
+            var row = rows[i];
+            if (old.Id != row.Id || old.RequestId != row.RequestId || old.Title != row.Title || old.Artist != row.Artist
+                || old.Album != row.Album || old.AlbumId != row.AlbumId || old.DurationMs != row.DurationMs
+                || old.Available != row.Available || old.MissingMetadata != !row.HasTrackMetadata
+                || old.PrimaryArtistName != row.PrimaryArtistNameToPersist || !old.Artists.SequenceEqual(row.Artists)
+                || old.CoverUri != row.CoverUri && old.CoverUri != ArtworkUri.Metadata(row.CoverUri)) return false;
+        }
+        return true;
+    }
+
+    private bool StillPublished(string path, PublishedSnapshot known)
+    {
+        using var location = SafeDirectoryScope.Acquire(_directory, create: false);
+        if (location is null) return false;
+        using var handle = GuardedStoreFile.OpenForRead(path);
+        if (handle is null) return false;
+        ValidateChecked(handle, path, directory: false);
+        if (RandomAccess.GetLength(handle) != known.Length) return false;
+        using var stream = new FileStream(handle, FileAccess.Read);
+        return SHA256.HashData(stream).AsSpan().SequenceEqual(known.Digest);
+    }
+
+    private Task ScheduleSave(FavoritesCacheSnapshot frozen, PublishedSnapshot? known)
+    {
         var path = Path.Combine(_directory, frozen.AccountHash + ".json");
         var state = States.GetOrAdd(path, _ => new());
         // Admission and publication share only the final rename lock. Serialization
@@ -112,13 +160,19 @@ internal sealed class FavoritesCacheStore
         return _schedule(() =>
         {
             if (revision != Volatile.Read(ref state.Revision)) return;
+            if (known is not null)
+            {
+                lock (state)
+                    if (revision != Volatile.Read(ref state.Revision) || StillPublished(path, known)) return;
+            }
             using var serialized = new BoundedJsonStream();
             JsonSerializer.Serialize(serialized, frozen, Json);
             var bytes = serialized.ToArray();
             lock (state)
             {
                 if (revision != Volatile.Read(ref state.Revision)) return;
-                WriteAtomic(path, bytes, state, revision);
+                if (WriteAtomic(path, bytes, state, revision))
+                    Volatile.Write(ref _published, new(frozen, bytes.Length, SHA256.HashData(bytes)));
             }
         });
     }
@@ -160,7 +214,7 @@ internal sealed class FavoritesCacheStore
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(uid)));
     }
 
-    private void WriteAtomic(string path, byte[] bytes, StoreState state, long revision)
+    private bool WriteAtomic(string path, byte[] bytes, StoreState state, long revision)
     {
         _ = UninstallPathGuard.Canonical(path);
         using var location = SafeDirectoryScope.Acquire(_directory, create: true)!;
@@ -172,7 +226,7 @@ internal sealed class FavoritesCacheStore
         try
         {
             _beforeCommit?.Invoke();
-            if (revision != Volatile.Read(ref state.Revision)) return;
+            if (revision != Volatile.Read(ref state.Revision)) return false;
             published = storage.Commit(staged, publish =>
             {
                 // Flush and metadata preparation stay outside the admission lock.
@@ -183,6 +237,7 @@ internal sealed class FavoritesCacheStore
                     return true;
                 }
             });
+            return published;
         }
         finally { if (!published) UninstallPathGuard.DiscardStagedFile(staged); }
     }

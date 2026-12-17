@@ -172,7 +172,7 @@ internal sealed partial class OfflineLibrary : IDisposable
     }
 
     internal async Task<VerifiedDownloadBatch> HoldDownloadCacheBatchAsync(IReadOnlyList<DownloadCacheRequest> requests, CancellationToken token,
-        bool verifyAllVariants = false)
+        bool verifyAllVariants = false, AutoFavoritesFiles? automaticFiles = null)
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(requests.Count, DownloadVerificationBatchSize);
         EnsureRecoveryReadReady();
@@ -201,7 +201,11 @@ internal sealed partial class OfflineLibrary : IDisposable
                     if (!files.ContainsKey(key))
                     {
                         VerifiedSavedFile? file;
-                        try { file = await HoldExpectedHashAsync(candidate, token, failIfUnavailable: true, parentsAlreadyHeld: true).ConfigureAwait(false); }
+                        try
+                        {
+                            file = await HoldExpectedHashAsync(candidate, token, failIfUnavailable: true, parentsAlreadyHeld: true,
+                                automaticFiles: automaticFiles).ConfigureAwait(false);
+                        }
                         catch (IOException error)
                         {
                             unavailable ??= error;
@@ -219,6 +223,7 @@ internal sealed partial class OfflineLibrary : IDisposable
                 if (verifiedCopies is not null)
                     results[i] = results[i] with { VerifiedCopies = verifiedCopies, RefusedCopies = refusedCopies };
             }
+            automaticFiles?.ObserveBatch(this, snapshot.Stamp.Hash, results);
             return new(results, Release);
         }
         catch { Release(); throw; }
@@ -654,7 +659,8 @@ internal sealed partial class OfflineLibrary : IDisposable
                     // native guard validates the opened object itself. Keep
                     // this exact handle alive through commit and deletion so
                     // nobody can mutate or replace the verified bytes.
-                    var handle = UninstallPathGuard.OpenOwnedFile(path, read: true);
+                    var handle = trackId is null ? UninstallPathGuard.OpenOwnedFile(path, read: true)
+                        : await OpenSingleRemovalAudioAsync(path, token).ConfigureAwait(false);
                     try { file = new FileStream(handle, FileAccess.Read, bufferSize: 1, isAsync: false); }
                     catch { handle.Dispose(); throw; }
                     var length = file.Length;
@@ -800,6 +806,19 @@ internal sealed partial class OfflineLibrary : IDisposable
     private static async Task<bool> RemovalHashMatchesAsync(FileStream file, string expected, CancellationToken token)
         => (await HashRemovalAudioAsync(file, token).ConfigureAwait(false)).Equals(expected, StringComparison.OrdinalIgnoreCase);
 
+    // A WPF decoder can release its last read handle shortly after Close().
+    // Retry only a sharing violation before validation, never a failed mutation.
+    private static async ValueTask<SafeFileHandle> OpenSingleRemovalAudioAsync(string path, CancellationToken token)
+    {
+        for (var delay = 15; ; delay *= 2)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return UninstallPathGuard.OpenOwnedFile(path, read: true); }
+            catch (Win32Exception error) when (error.NativeErrorCode == 32 && delay <= 120)
+            { await Task.Delay(delay, token).ConfigureAwait(false); }
+        }
+    }
+
     private static async Task<string> HashRemovalAudioAsync(FileStream file, CancellationToken token)
     {
         // Staged streams retain only their protected handle. A read buffer belongs
@@ -820,7 +839,7 @@ internal sealed partial class OfflineLibrary : IDisposable
     internal long DownloadVerificationRejectionVersion => Interlocked.Read(ref _downloadVerificationRejectionVersion);
 
     private async Task<VerifiedSavedFile?> HoldExpectedHashAsync(OfflineItem item, CancellationToken cancellationToken,
-        bool failIfUnavailable = false, bool parentsAlreadyHeld = false)
+        bool failIfUnavailable = false, bool parentsAlreadyHeld = false, AutoFavoritesFiles? automaticFiles = null)
     {
         var path = ResolvePath(item.FileName);
         UninstallPathGuard.AncestorLease? parents = null;
@@ -850,6 +869,7 @@ internal sealed partial class OfflineLibrary : IDisposable
                     Interlocked.Increment(ref _downloadVerificationRejectionVersion);
                 return null;
             }
+            automaticFiles?.ObserveFile(path, revision, file.SafeFileHandle);
             var verified = new VerifiedSavedFile(parents, file);
             parents = null;
             file = null;

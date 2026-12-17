@@ -166,6 +166,32 @@ public partial class MainWindow
         return null;
     }
 
+    private Task PlayQueueSelectionAsync(TrackRow track, int index, bool requireExactOfflineVariant,
+        NativePlayer.LocalPlaybackAdmission? admission)
+    {
+        if (_closed || index < 0 || index >= _queue.Count || !ReferenceEquals(_queue[index], track)) return Task.CompletedTask;
+        // Validate the old queue version before SelectAt changes it. A manual
+        // selection must still clear forward history, even in shuffle mode.
+        var occurrence = _playbackQueue.OccurrenceTokenAt(index);
+        var prepared = admission is null && !_loadingStream && !_advancingPlayback && !_offlineMaintenance
+            && _queueAdmissionCts is null && !_player.OutputRouteChanging && !AudioOutputChangePending
+            && !_accountCts.IsCancellationRequested && !_lifetime.IsCancellationRequested
+            && _playbackQueue.CurrentOccurrenceToken != occurrence && _preparedPlayback?.Identity.NextOccurrence == occurrence
+            ? ReadyNextPlayback(naturalEnd: false) : null;
+        if (!_playbackQueue.SelectAt(index)) return Task.CompletedTask;
+        var promoted = false;
+        if (prepared is not null)
+        {
+            var local = RefreshLocalPlaybackSource(track, requireExactOfflineVariant);
+            var exact = requireExactOfflineVariant && track.IsOfflineLibraryRow;
+            if ((!exact || local is not null && prepared.OpenedLocalSource == local)
+                && (local is not null || _session is not null && track.CanPlay && track.LocalPath is null && !track.IsOfflineLibraryRow))
+                promoted = PromotePrepared(track, prepared, local, _playbackQueue.CurrentOccurrenceToken, automatic: false);
+        }
+        return PlayTrackCoreAsync(track, promoted ? prepared : null, automatic: false, alreadyPromoted: promoted,
+            requireExactOfflineVariant: requireExactOfflineVariant, localAdmission: admission);
+    }
+
     private bool PromotePrepared(TrackRow track, PreparedPlayback? prepared, LocalAudioSource? localSource, long? occurrence, bool automatic)
     {
         if (IsAudioOutputUnavailable || prepared is null || !ReferenceEquals(prepared.Track, track) || prepared.Identity.NextOccurrence != occurrence

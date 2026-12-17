@@ -22,7 +22,9 @@ public partial class MainWindow
     private bool? _pendingRestoredShuffle;
     private RepeatMode? _pendingRestoredRepeat;
     private PlaybackStateStore.ClearRetry? _pendingPlaybackStateClear;
+    private Task? _playbackStateRestoreTask;
     private Task? _playbackStateWriteTask;
+    private PlaybackSnapshot? _pendingPlaybackStateSave;
     private TaskCompletionSource? _playbackRestoreAdmission;
 
     private bool PlaybackPersistenceEnabled => _restore && !_demo;
@@ -35,12 +37,32 @@ public partial class MainWindow
         if (PlaybackPersistenceEnabled) _playbackStateStore = new PlaybackStateStore(_diagnosticsDirectory);
     }
 
+    // The final retry on exit has to settle synchronously before the checkpoint
+    // decision. Normal activation and recovery leave disk access to a worker.
     private void RestorePlaybackState(string accountUid)
+        => RestorePlaybackStateCoreAsync(accountUid, background: false).GetAwaiter().GetResult();
+
+    private async Task RestoreSessionPlaybackAsync(string accountUid)
     {
-        if (!PlaybackPersistenceEnabled || _playbackStateStore is null || _closed) return;
+        var generation = _accountGeneration;
+        await RestorePlaybackStateAsync(accountUid);
+        if (generation == _accountGeneration) _ = RetryPlaybackRestoreAfterRecoveryAsync();
+    }
+
+    private Task RestorePlaybackStateAsync(string accountUid)
+    {
+        if (_playbackStateAccountUid == accountUid && !_playbackStateInvalidated
+            && _playbackStateRestoreTask is { IsCompleted: false } pending) return pending;
+        return _playbackStateRestoreTask = RestorePlaybackStateCoreAsync(accountUid, background: true);
+    }
+
+    private async Task RestorePlaybackStateCoreAsync(string accountUid, bool background)
+    {
+        if (!PlaybackPersistenceEnabled || _playbackStateStore is not { } store || _closed) return;
         var sameAccount = _playbackStateAccountUid == accountUid && !_playbackStateInvalidated;
         if (!sameAccount)
         {
+            _pendingPlaybackStateSave = null;
             _playbackStateRestoreItemsVersion = _playbackQueue.ItemsVersion;
             _pendingRestoredShuffle = null;
             _pendingRestoredRepeat = null;
@@ -65,21 +87,46 @@ public partial class MainWindow
         _playbackStateRestoreUnavailable = false;
         _playbackStateOfflineRestoreUnavailable = false;
         if (hasLivePlayback) return;
-        var snapshot = _playbackStateStore.Load(accountUid);
-        if (snapshot is null)
+        var token = _accountCts.Token;
+        var generation = _accountGeneration;
+        var replacement = _playbackQueue.ReplacementVersion;
+        var items = _playbackQueue.ItemsVersion;
+        var library = _offline;
+        // No timer or queue edit may publish an empty checkpoint before we
+        // know whether the old one is valid and belongs to this account.
+        _playbackStateWriteBlocked = true;
+        bool OwnsRead() => !_closed && !token.IsCancellationRequested && generation == _accountGeneration
+            && !_playbackStateInvalidated && _playbackStateAccountUid == accountUid && _playbackStateStore == store
+            && _playbackStateWriteBlocked && (!background || _account?.Uid == accountUid);
+        (PlaybackSnapshot? Snapshot, PlaybackStateReadStatus Status, RestoredPlaybackQueue? Queue) Read()
         {
-            _untouchedForeignPlaybackState = _playbackStateStore.LastReadStatus == PlaybackStateReadStatus.OtherAccount;
-            if (_playbackStateStore.LastReadStatus is PlaybackStateReadStatus.Invalid or PlaybackStateReadStatus.Unavailable)
-            {
-                _playbackStateWriteBlocked = true;
-                _playbackStateRestoreUnavailable = _playbackStateStore.LastReadStatus == PlaybackStateReadStatus.Unavailable;
-                _diagnostics.LastErrorType = "PlaybackRestore:" + _playbackStateStore.LastReadStatus;
-            }
-            return;
+            var snapshot = store.Load(accountUid);
+            return (snapshot, store.LastReadStatus, snapshot is null ? null
+                : PlaybackStateStore.RestoreQueueCore(snapshot, library, localOnly: false, background, token));
         }
         try
         {
-            var restored = PlaybackStateStore.RestoreQueue(snapshot, _offline);
+            if (background && _playbackStateWriteTask is { IsCompleted: false } previous)
+            {
+                await previous.WaitAsync(token);
+                if (!OwnsRead()) return;
+            }
+            var (snapshot, status, restored) = background ? await Task.Run(Read, token) : Read();
+            if (!OwnsRead()) return;
+            if (status is PlaybackStateReadStatus.Invalid or PlaybackStateReadStatus.Unavailable)
+            {
+                _playbackStateRestoreUnavailable = status == PlaybackStateReadStatus.Unavailable;
+                _diagnostics.LastErrorType = "PlaybackRestore:" + status;
+                return;
+            }
+            _untouchedForeignPlaybackState = status == PlaybackStateReadStatus.OtherAccount;
+            if (replacement != _playbackQueue.ReplacementVersion || items != _playbackQueue.ItemsVersion || HasLiveQueueForRestore)
+            {
+                _playbackStateWriteBlocked = false;
+                if (!_loadingStream) QueuePlaybackStateSave(force: true);
+                return;
+            }
+            if (snapshot is null || restored is null) { _playbackStateWriteBlocked = false; return; }
             var shuffle = _pendingRestoredShuffle ?? snapshot.Shuffle;
             _playbackQueue.RestoreItems(restored.Tracks, restored.CurrentIndex, shuffle, _pendingRestoredRepeat ?? snapshot.Repeat,
                 shuffle ? restored.PlayNextIndices : null);
@@ -105,10 +152,13 @@ public partial class MainWindow
             }
             RefreshPlaybackView();
             UpdateControls(); UpdateProgress();
+            _playbackStateWriteBlocked = false;
             RequestRestoredPlaybackArtwork(artwork);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or MusicException or JsonException or Win32Exception)
         {
+            if (!OwnsRead()) return;
             // A corrupt offline index must not turn its unchecked paths into
             // playable files, nor cause the stored queue to be overwritten.
             _playbackStateWriteBlocked = true;
@@ -156,7 +206,7 @@ public partial class MainWindow
             try { await _offline.RecoverPendingAsync(token); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException or CryptographicException or JsonException) { }
             if (OwnsRetry() && await WaitForPlaybackRestoreAdmissionAsync(token) && OwnsRetry())
-                RestorePlaybackState(account.Uid);
+                await RestorePlaybackStateAsync(account.Uid);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
     }
@@ -195,6 +245,7 @@ public partial class MainWindow
                 _playbackStateWriteBlocked = _playbackStateRestoreUnavailable = _playbackStateOfflineRestoreUnavailable = false;
             }
             else store.Save(current);
+            _pendingPlaybackStateSave = null;
             _untouchedForeignPlaybackState = false;
             _pendingPlaybackStateClear = null;
             _lastPlaybackStateSave = DateTimeOffset.UtcNow;
@@ -232,34 +283,48 @@ public partial class MainWindow
             duration is { } native && _playbackQueue.CurrentOccurrenceToken is { } occurrence ? (occurrence, native) : null);
     }
 
-    // Called by the normal progress timer; close/pause/seek save immediately.
+    // The timer is throttled. Transport commands always capture the accepted
+    // position, retaining only the latest snapshot while a write is in flight.
     private void PersistPlaybackStateIfDue() => QueuePlaybackStateSave(force: false);
 
     private void QueuePlaybackStateSave(bool force)
     {
-        if (_closeCommitInProgress || (!force && DateTimeOffset.UtcNow - _lastPlaybackStateSave < TimeSpan.FromSeconds(5))
-            || _playbackStateWriteTask is { IsCompleted: false }
-            || !PlaybackPersistenceEnabled || _playbackStateStore is null || _playbackStateInvalidated || _playbackStateWriteBlocked || _pendingPlaybackStateClear is not null
+        if (PlaybackRestoreAdmissionPaused || _closed || (!force && (DateTimeOffset.UtcNow - _lastPlaybackStateSave < TimeSpan.FromSeconds(5)
+            || _playbackStateWriteTask is { IsCompleted: false }))
+            || !PlaybackPersistenceEnabled || _playbackStateStore is not { } store || _playbackStateInvalidated || _playbackStateWriteBlocked || _pendingPlaybackStateClear is not null
             || _account is null || _playbackStateAccountUid != _account.Uid || PreserveForeignPlaybackCheckpoint) return;
         // Validation can fail synchronously before the background write starts.
         // Throttle that failure too; keep the last good snapshot and live queue.
         _lastPlaybackStateSave = DateTimeOffset.UtcNow;
         try
         {
-            _playbackStateWriteTask = SaveAsync(CapturePlaybackState(_account.Uid));
+            _pendingPlaybackStateSave = CapturePlaybackState(_account.Uid);
+            if (_playbackStateWriteTask is not { IsCompleted: false })
+                _playbackStateWriteTask = SaveAsync();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { _diagnostics.LastErrorType = "PlaybackSave:" + ex.GetType().Name; }
-        async Task SaveAsync(PlaybackSnapshot snapshot)
+        async Task SaveAsync()
         {
-            try { await _playbackStateStore.SaveInBackgroundAsync(snapshot); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-            { _diagnostics.LastErrorType = "PlaybackSave:" + ex.GetType().Name; }
+            while (_pendingPlaybackStateSave is { } snapshot)
+            {
+                _pendingPlaybackStateSave = null;
+                if (_closed || _playbackStateInvalidated || _playbackStateStore != store
+                    || _playbackStateAccountUid != snapshot.AccountUid || _account?.Uid != snapshot.AccountUid) return;
+                try { await store.SaveInBackgroundAsync(snapshot); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    if (!_closed && _account?.Uid == snapshot.AccountUid)
+                        _diagnostics.LastErrorType = "PlaybackSave:" + ex.GetType().Name;
+                }
+            }
         }
     }
 
     private bool ClearPlaybackState(string? accountUid)
     {
+        _pendingPlaybackStateSave = null;
+        _playbackStateRestoreTask = null;
         _playbackStateInvalidated = true;
         _playbackStateWriteBlocked = false;
         _playbackStateRestoreUnavailable = false;

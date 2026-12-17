@@ -72,13 +72,13 @@ public partial class MainWindow
     private void Shuffle_Click(object sender, RoutedEventArgs e)
     {
         _playbackQueue.Shuffle = !_playbackQueue.Shuffle;
-        if (_playbackStateRestoreUnavailable) _pendingRestoredShuffle = _playbackQueue.Shuffle;
+        if (_playbackStateRestoreUnavailable || _playbackStateRestoreTask is { IsCompleted: false }) _pendingRestoredShuffle = _playbackQueue.Shuffle;
         UpdateControls();
     }
     private void Repeat_Click(object sender, RoutedEventArgs e)
     {
         _playbackQueue.Repeat = (RepeatMode)(((int)_playbackQueue.Repeat + 1) % 3);
-        if (_playbackStateRestoreUnavailable) _pendingRestoredRepeat = _playbackQueue.Repeat;
+        if (_playbackStateRestoreUnavailable || _playbackStateRestoreTask is { IsCompleted: false }) _pendingRestoredRepeat = _playbackQueue.Repeat;
         UpdateControls();
     }
     private void Enqueue_Click(object sender, RoutedEventArgs e) => AddSelectedToQueue(false);

@@ -14,14 +14,29 @@ internal sealed partial class OfflineLibrary
     internal Action? BeforeOpenedCheckpointProofForChecks { get; set; }
 
     internal LocalAudioSource? ResolvePlaybackSource(TrackRow track, bool requireExactOfflineVariant = false)
-    {
-        if (!IsAvailable) return null;
-        var selectedPath = track.LocalPath;
-        var exact = requireExactOfflineVariant && track.IsOfflineLibraryRow;
-        if (selectedPath is not null && !IsIndexedPath(selectedPath))
-            return exact ? null : new(selectedPath, track.LocalQuality ?? "Локальное аудио");
+        => new PlaybackLookup(this).Resolve(track, requireExactOfflineVariant);
 
-        return LoadPlaybackLibrary() is { } library ? ResolveIndexedTrack(track, library, exact) : null;
+    // One synchronous search, including exact badges and fallback editions.
+    // Never carry the index across an await or reuse it for playback admission.
+    internal ref struct PlaybackLookup(OfflineLibrary owner)
+    {
+        private LibraryCache? _index;
+        private bool _loaded;
+
+        internal LocalAudioSource? Resolve(TrackRow track, bool requireExactOfflineVariant = false)
+        {
+            if (!owner.IsAvailable) return null;
+            var selectedPath = track.LocalPath;
+            var exact = requireExactOfflineVariant && track.IsOfflineLibraryRow;
+            if (selectedPath is not null && !owner.IsIndexedPath(selectedPath))
+                return exact ? null : new(selectedPath, track.LocalQuality ?? "Локальное аудио");
+
+            if (!_loaded) { _index = owner.LoadPlaybackLibrary(); _loaded = true; }
+            return _index is null ? null : owner.ResolveIndexedTrack(track, _index, exact);
+        }
+
+        internal LocalAudioSource? Check(TrackRow track, LocalAudioSource? source, OfflineCopyChecks? checks, bool allowAlternate)
+            => owner.ApplyOfflineCopyCheck(track, source, checks, allowAlternate, _index);
     }
 
     private LocalAudioSource? ResolveIndexedTrack(TrackRow track, LibraryCache library, bool exact)
@@ -60,10 +75,12 @@ internal sealed partial class OfflineLibrary
 
     // One restore uses one validated index for both audio and artwork. Never use
     // the last playable fallback to rebind a checkpoint after an index failure.
-    internal Func<TrackRow, (OfflineItem? Item, bool ExactQuality, string? Artwork)> CaptureCheckpointLookup()
+    internal Func<TrackRow, (OfflineItem? Item, bool ExactQuality, string? Artwork)> CaptureCheckpointLookup(out int indexed)
     {
+        indexed = 0;
         if (!IsAvailable) return static _ => default;
         var library = LoadLibrary();
+        indexed = library.Items.Count;
         return track =>
         {
             var item = track.IsOfflineLibraryRow ? FindBoundCheckpointItem(track, library) : Find(track, library);
@@ -164,10 +181,6 @@ internal sealed partial class OfflineLibrary
             return (source, source is null && !track.Available && candidate is { Bytes: not null });
         };
     }
-
-    internal LocalAudioSource? ApplyOfflineCopyCheck(TrackRow track, LocalAudioSource? source,
-        OfflineCopyChecks? checks, bool allowAlternate)
-        => ApplyOfflineCopyCheck(track, source, checks, allowAlternate, null);
 
     private LocalAudioSource? ApplyOfflineCopyCheck(TrackRow track, LocalAudioSource? source,
         OfflineCopyChecks? checks, bool allowAlternate, LibraryCache? library)

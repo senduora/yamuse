@@ -216,7 +216,7 @@
         </Grid>
       </StackPanel>
       <Grid Grid.Row="3">
-        <ListView x:Name="TracksList" local:SmoothScroll.Enabled="True" SelectionMode="Extended" AlternationCount="2147483647" Background="Transparent" Foreground="{DynamicResource ForegroundBrush}" BorderThickness="0" Padding="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True" VirtualizingPanel.ScrollUnit="Pixel" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" MouseDoubleClick="Tracks_DoubleClick" SelectionChanged="Tracks_SelectionChanged" PreviewMouseRightButtonDown="Track_RightClick">
+        <local:BatchSelectionListView x:Name="TracksList" local:SmoothScroll.Enabled="True" SelectionMode="Extended" AlternationCount="2147483647" Background="Transparent" Foreground="{DynamicResource ForegroundBrush}" BorderThickness="0" Padding="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True" VirtualizingPanel.ScrollUnit="Pixel" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" MouseDoubleClick="Tracks_DoubleClick" SelectionChanged="Tracks_SelectionChanged" PreviewMouseRightButtonDown="Track_RightClick">
           <ListView.ContextMenu><ContextMenu>
             <MenuItem Header="Добавить в избранное" Click="LikeTrack_Click"><MenuItem.Icon><Path Data="{StaticResource MenuLikeGeometry}" Style="{StaticResource MenuGlyph}"/></MenuItem.Icon></MenuItem>
             <MenuItem Header="Убрать из избранного" Click="UnlikeTrack_Click"><MenuItem.Icon><Path Data="{StaticResource MenuUnlikeGeometry}" Style="{StaticResource MenuGlyph}"/></MenuItem.Icon></MenuItem>
@@ -272,7 +272,7 @@
               <GridViewColumn Width="64"><GridViewColumn.Header><GridViewColumnHeader Content="ВРЕМЯ" Tag="Duration" Click="TrackSort_Click" Cursor="Hand" Padding="4,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Duration}" Foreground="{StaticResource MutedBrush}" FontSize="12" HorizontalAlignment="Right"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
             </GridView>
           </ListView.View>
-        </ListView>
+        </local:BatchSelectionListView>
         <ListBox x:Name="CatalogList" local:SmoothScroll.Enabled="True" Visibility="Collapsed" Background="Transparent" Foreground="{DynamicResource ForegroundBrush}" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True" VirtualizingPanel.ScrollUnit="Pixel" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.IsVirtualizingWhenGrouping="True" VirtualizingPanel.VirtualizationMode="Recycling" MouseDoubleClick="Catalog_DoubleClick" SelectionChanged="Catalog_SelectionChanged" ItemTemplate="{StaticResource CatalogResultRow}">
           <ListBox.GroupStyle><GroupStyle><GroupStyle.HeaderTemplate><DataTemplate><TextBlock Text="{Binding Name, Converter={StaticResource CatalogGroupLabel}}" FontSize="18" FontWeight="SemiBold" Margin="8,16,0,9"/></DataTemplate></GroupStyle.HeaderTemplate></GroupStyle></ListBox.GroupStyle>
           <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem" BasedOn="{StaticResource FlatListItem}"/></ListBox.ItemContainerStyle>

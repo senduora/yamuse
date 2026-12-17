@@ -269,9 +269,8 @@ public partial class MainWindow
 
         async Task PlayAsync(NativePlayer.LocalPlaybackAdmission? admission)
         {
-            if (!OwnsRow() || !CanSelectWhileRemovingAudio(row.Track, requireExactOfflineVariant: true)
-                || !_playbackQueue.SelectAt(row.Index)) return;
-            await PlayTrackCoreAsync(row.Track, null, false, requireExactOfflineVariant: true, localAdmission: admission);
+            if (!OwnsRow() || !CanSelectWhileRemovingAudio(row.Track, requireExactOfflineVariant: true)) return;
+            await PlayQueueSelectionAsync(row.Track, row.Index, requireExactOfflineVariant: true, admission);
         }
     }
 

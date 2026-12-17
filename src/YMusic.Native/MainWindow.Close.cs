@@ -25,7 +25,8 @@ public partial class MainWindow
     }
 
     private Task DrainExitWritesAsync() => _restore && !_demo
-        ? Task.WhenAll(DrainFavoritesCacheWritesAsync(), DrainSessionRefreshWritesAsync())
+        ? Task.WhenAll(DrainFavoritesCacheWritesAsync(), DrainSessionRefreshWritesAsync(),
+            _playbackStateRestoreTask ?? Task.CompletedTask, _playbackStateWriteTask ?? Task.CompletedTask)
         : DrainSessionRefreshWritesAsync();
 
     private async Task CommitAndCloseAsync()
