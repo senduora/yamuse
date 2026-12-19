@@ -76,6 +76,7 @@ public partial class MainWindow
         if (_section == "offline") await RetryDownloadQueueRestoreAsync();
     }
     private static bool IsOfflineSection(string section) => section is "offline" or "offline-playlists" or "offline-playlist-detail";
+    private bool CanFilterTracks => _session is not null || _demo || IsOfflineSection(_section) || _section is "queue" or "queue-history";
     private void SetSection(string section, string title) => NavigateSection(section, title, remember: true);
 
     private void AdvanceViewGeneration()
@@ -105,6 +106,7 @@ public partial class MainWindow
         if (section != "queue") StopQueueOfflineWatcher();
         if (section == "download-center") _ = RefreshDownloadStorageAsync();
         else _downloadStorageCts?.Cancel();
+        TrackNumberColumn.CellTemplate = (DataTemplate)FindResource(section == "queue" ? "QueueTrackNumberCell" : "SourceTrackNumber");
         FitTrackColumns();
         CollectionOptionsPopup.IsOpen = false;
         CollectionToolbar.Visibility = section is "search" or "download-center" ? Visibility.Collapsed : Visibility.Visible;
@@ -115,8 +117,8 @@ public partial class MainWindow
         AdvanceViewGeneration();
         QueueActions.Visibility = Visibility.Collapsed;
         CollectionTitle.Text = title;
-        FilterBox.Clear(); _query = "";
-        FilterBox.IsEnabled = _session is not null || IsOfflineSection(section) || _demo;
+        SetTrackFilter("");
+        FilterBox.IsEnabled = CanFilterTracks;
         RefreshButton.Visibility = _session is not null || IsOfflineSection(section) ? Visibility.Visible : Visibility.Collapsed;
         RefreshButton.ToolTip = section == "wave" ? "Новая волна" : "Обновить раздел";
         FilterHint.Text = section switch { "favorites" => "Поиск в избранном", "offline" => "Поиск в скачанном", "wave" => "Поиск в очереди волны", _ => "Поиск в этом списке" };
@@ -141,7 +143,7 @@ public partial class MainWindow
     private void ShowRows(IEnumerable<TrackRow> rows)
     {
         _catalogShowing = false; CatalogList.Visibility = Visibility.Collapsed; TracksList.Visibility = Visibility.Visible;
-        FilterBox.IsEnabled = _session is not null || IsOfflineSection(_section) || _demo;
+        FilterBox.IsEnabled = CanFilterTracks;
         PlaySelectionButton.Content = "▶  Слушать";
         var snapshot = rows.ToArray();
         if (IsOfflineSection(_section))
@@ -215,6 +217,8 @@ public partial class MainWindow
                     mode == WaveMode.Album ? albumSeed : null);
                 if (!CanAccept()) return;
             }
+            await PreparePlaybackIndex().WaitAsync(cts.Token);
+            if (!CanAccept()) return;
             var playable = WavePlayableTracks(candidate?.Batch.Tracks ?? _waveTracks);
             TrackRow? first = null;
             foreach (var track in playable)
@@ -292,16 +296,21 @@ public partial class MainWindow
     private TrackRow[] WavePlayableTracks(IReadOnlyList<TrackRow> tracks)
     {
         var unavailable = tracks.Where(track => !track.CanPlay).ToArray();
-        if (unavailable.Length > 0) ApplyOfflineStates(unavailable);
-        return tracks.Where(HasReadyWavePlaybackSource).ToArray();
+        // The choice of playable tracks depends on these marks in this turn.
+        if (unavailable.Length > 0) ReadTrackStates(unavailable, displayOnly: false);
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
+        var playable = new List<TrackRow>(tracks.Count);
+        foreach (var track in tracks)
+            if (HasReadyWavePlaybackSource(track, ref lookup)) playable.Add(track);
+        return playable.ToArray();
     }
 
-    private bool HasReadyWavePlaybackSource(TrackRow track)
+    private bool HasReadyWavePlaybackSource(TrackRow track, ref OfflineLibrary.PlaybackLookup lookup)
     {
         if (!track.CanPlay) return false;
         var canUseOnline = _session is not null && track.Available && !track.IsOfflineLibraryRow && track.LocalPath is null;
         if (canUseOnline && !BlocksOfflineOpen(track.Id)) return true;
-        var source = RefreshLocalPlaybackSource(track);
+        var source = RefreshPlaybackCandidate(track, false, ref lookup);
         return source is null ? canUseOnline : track.CanPlay && (source.Bytes is null || !BlocksOfflineOpen(track.Id));
     }
 
@@ -344,6 +353,11 @@ public partial class MainWindow
             {
                 var batch = await _api.MoreWaveAsync(session, previousBatch, cts.Token);
                 if (!OwnsWave()) return;
+                if (batch.Tracks.Any(track => !track.Available || BlocksOfflineOpen(track.Id)))
+                {
+                    await PreparePlaybackIndex().WaitAsync(cts.Token);
+                    if (!OwnsWave()) return;
+                }
                 var playable = WavePlayableTracks(batch.Tracks);
                 if (!OwnsWave()) return;
                 var version = _playbackQueue.Version;

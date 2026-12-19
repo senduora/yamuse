@@ -144,6 +144,14 @@ internal static partial class Program
                 foreach (var (width, height) in new[] { (1280, 860), (1050, 680) }) {
                     window.Width = width; window.Height = height; window.UpdateLayout();
                     await HomeWaveUi041Capture(window, "download-center", theme, width, height);
+                    var list = SaVisuals<ListView>(view).Single();
+                    var viewer = Cr040Viewer(list);
+                    var error = SaVisuals<TextBlock>(list).Single(text => text.Text == entries[1].Error);
+                    var bounds = error.TransformToAncestor(list).TransformBounds(new Rect(error.RenderSize));
+                    Assert(viewer.ScrollableWidth <= 1 && error.IsVisible && bounds.Width > 100 && bounds.Right <= list.ActualWidth + 1,
+                        $"clipped download error in {theme}/{width}, horizontal overflow {viewer.ScrollableWidth}, bounds {bounds}");
+                    var retry = SaVisuals<Button>(view).Single(button => button.Name == "DownloadRetryButton");
+                    Assert(queue.Notice.Contains($"«{retry.Content}»", StringComparison.Ordinal), "download notice refers to a missing action");
                 }
             }
             var before = queue.Entries.Select(entry => (entry.Track.Id, entry.State, entry.Bytes)).ToArray();
@@ -184,7 +192,10 @@ internal static partial class Program
         var sample = new DrawingVisual();
         using (var drawing = sample.RenderOpen()) {
             drawing.DrawRectangle(window.Background, null, new Rect(size));
-            drawing.DrawRectangle(new VisualBrush(client), null, new Rect(size));
+            // A collapsed panel can retain bounds from the previous window size.
+            // Use the visible client rectangle so hidden content cannot shrink the capture.
+            var viewport = new Rect(size);
+            drawing.DrawRectangle(new VisualBrush(client) { ViewboxUnits = BrushMappingMode.Absolute, Viewbox = viewport }, null, viewport);
         }
         var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); bitmap.Render(sample);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));

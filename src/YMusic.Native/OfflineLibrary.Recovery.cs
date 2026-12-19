@@ -24,19 +24,41 @@ internal sealed partial class OfflineLibrary
     // A stale transaction is recovered off the UI thread. Reads never acquire
     // Gate: an active operation owns its journal; stale recovery reports a
     // temporary unavailable state until its shared task completes.
-    internal async Task RecoverPendingAsync(CancellationToken token = default)
+    internal async Task RecoverPendingAsync(CancellationToken token = default, bool backgroundProbe = false)
     {
-        try { await ScheduleRecoveryIfNeeded().WaitAsync(token).ConfigureAwait(false); }
+        try
+        {
+            var recovery = backgroundProbe ? ScheduleBackgroundProbe(token) : ScheduleRecoveryIfNeeded();
+            await recovery.WaitAsync(token).ConfigureAwait(false);
+        }
         catch (Exception error) when (error is Win32Exception or UnauthorizedAccessException)
         { throw new IOException("Не удалось восстановить прерванную операцию с офлайн-библиотекой.", error); }
+    }
+
+    // Take ownership of a running operation before yielding. Even a failure
+    // that completes before the worker starts must reach the original caller.
+    // A fresh on-disk journal probe, on the other hand, can block for a while.
+    private Task ScheduleBackgroundProbe(CancellationToken token)
+    {
+        if (Monitor.TryEnter(_directoryState.RecoverySync))
+        {
+            try { if (CurrentRecoveryUnderLock() is { } pending) return pending; }
+            finally { Monitor.Exit(_directoryState.RecoverySync); }
+        }
+        return Task.Run(ScheduleRecoveryIfNeeded, token);
+    }
+
+    private Task? CurrentRecoveryUnderLock()
+    {
+        if (_directoryState.StorageMutationActive) return Task.CompletedTask;
+        return _directoryState.RecoveryTask is { IsCompleted: false } pending ? pending : null;
     }
 
     private Task ScheduleRecoveryIfNeeded()
     {
         lock (_directoryState.RecoverySync)
         {
-            if (_directoryState.StorageMutationActive) return Task.CompletedTask;
-            if (_directoryState.RecoveryTask is { IsCompleted: false } pending) return pending;
+            if (CurrentRecoveryUnderLock() is { } pending) return pending;
             try
             {
                 _beforeRecoveryProbeForChecks?.Invoke();

@@ -38,6 +38,7 @@ public partial class MainWindow
 
     private int[] ReadSelectedQueueIndices(IReadOnlyList<TrackRow> queue)
     {
+        if (TracksList.SelectedItems.Count == 0) return [];
         var visible = _view.Cast<TrackRow>().ToArray();
         var selectedCounts = new Dictionary<TrackRow, int>(ReferenceEqualityComparer.Instance);
         foreach (TrackRow row in TracksList.SelectedItems) selectedCounts[row] = selectedCounts.GetValueOrDefault(row) + 1;
@@ -74,20 +75,29 @@ public partial class MainWindow
     private IEnumerable<(int ViewIndex, int QueueIndex, TrackRow Row, bool Repeated)> VisibleQueueOccurrences(IReadOnlyList<TrackRow>? snapshot = null)
     {
         var queue = snapshot ?? _queue;
-        var positions = new Dictionary<TrackRow, Queue<int>>(ReferenceEqualityComparer.Instance);
-        var repeats = new HashSet<TrackRow>(ReferenceEqualityComparer.Instance);
+        var positions = new Dictionary<TrackRow, int>(queue.Count, ReferenceEqualityComparer.Instance);
+        // Most rows occur once. Allocate a list of positions only for actual
+        // repeated references, which still need exact occurrence tracking.
+        var repeats = new Dictionary<TrackRow, Queue<int>>(ReferenceEqualityComparer.Instance);
         for (var i = 0; i < queue.Count; i++)
         {
             var row = queue[i];
-            if (positions.TryGetValue(row, out var indices)) repeats.Add(row);
-            else positions[row] = indices = new();
+            if (positions.TryAdd(row, i)) continue;
+            if (!repeats.TryGetValue(row, out var indices))
+            {
+                repeats[row] = indices = new();
+                indices.Enqueue(positions[row]);
+            }
             indices.Enqueue(i);
         }
         var viewIndex = 0;
         foreach (TrackRow row in _view)
         {
-            if (positions.TryGetValue(row, out var indices) && indices.TryDequeue(out var queueIndex))
-                yield return (viewIndex, queueIndex, row, repeats.Contains(row));
+            if (repeats.TryGetValue(row, out var indices))
+            {
+                if (indices.TryDequeue(out var index)) yield return (viewIndex, index, row, true);
+            }
+            else if (positions.Remove(row, out var single)) yield return (viewIndex, single, row, false);
             viewIndex++;
         }
     }
@@ -107,6 +117,13 @@ public partial class MainWindow
         if (visible.Length == TracksList.Items.Count && visible.All(item => item.Selected))
         {
             if (TracksList.SelectedItems.Count != visible.Length) TracksList.SelectAll();
+            return;
+        }
+        // Only a partial selection of a repeated reference needs containers.
+        // A normal multi-row restore should publish one SelectionChanged.
+        if (TracksList.SelectedItems.Count == 0 && !visible.Any(item => item.Repeated && item.Selected))
+        {
+            TracksList.ReplaceSelection(visible.Where(item => item.Selected).Select(item => item.Row));
             return;
         }
         var current = SelectedQueueIndices().ToHashSet();

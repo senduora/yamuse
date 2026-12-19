@@ -36,7 +36,7 @@ internal static class Program
         using var instanceMutex = mode == StartupMode.Normal
             ? App.TryBeginNormalStartup(
                 () => (startupBlockReason = UninstallSupport.GetNormalStartupBlockReason()) is not null,
-                () => MessageBox.Show("Yamuse уже открыт. Переключитесь на его окно.", AppBranding.Name, MessageBoxButton.OK, MessageBoxImage.Information))
+                ShowExistingInstance)
             : null;
         if (mode == StartupMode.Normal && instanceMutex is null)
         {
@@ -44,10 +44,14 @@ internal static class Program
             return;
         }
 
+        // Admit activation before updater checks and migration. A second click
+        // during startup can then be delivered when the first window is ready.
+        using var activation = instanceMutex is null ? null : InstanceActivation.TryListen();
         if (!ContinueToWindow(mode, StartupUpdaterFinished, () => RunVelopack(args), out var lifecycleFailed))
         {
             if (mode == StartupMode.Normal)
             {
+                activation?.Dispose();
                 instanceMutex!.Dispose();
                 MessageBox.Show("Yamuse ещё применяет обновление. Дождитесь завершения и запустите приложение снова.",
                     AppBranding.Name, MessageBoxButton.OK, MessageBoxImage.Information);
@@ -60,9 +64,16 @@ internal static class Program
             RecoverInstalledUpdateLocator = CanRecoverInstalledUpdateLocator(
                 VelopackLocator.IsCurrentSet ? VelopackLocator.Current : null, Environment.ProcessPath!,
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
-        var app = new App();
+        var app = new App { Activation = activation };
         app.InitializeComponent();
         app.Run();
+    }
+
+    private static void ShowExistingInstance()
+    {
+        if (!InstanceActivation.Request())
+            MessageBox.Show("Не удалось показать окно Yamuse в этом сеансе Windows. Проверьте значок в области уведомлений.",
+                AppBranding.Name, MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     internal static bool ContinueToWindow(StartupMode mode, Func<bool> updaterFinished, Action runLifecycle, out bool lifecycleFailed)

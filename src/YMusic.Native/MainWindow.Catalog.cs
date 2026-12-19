@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -8,7 +7,7 @@ namespace YMusic.Native;
 
 public partial class MainWindow
 {
-    private readonly ObservableCollection<CatalogItem> _catalogItems = new();
+    private readonly BatchRows<CatalogItem> _catalogItems = new();
     private bool _catalogShowing;
     private bool _catalogWriting;
     private CancellationTokenSource? _playlistChooserRequest;
@@ -68,7 +67,7 @@ public partial class MainWindow
     private async void CatalogSearch_Click(object sender, RoutedEventArgs e) => await SearchCatalogViewAsync(false);
     private async void MoreCatalog_Click(object sender, RoutedEventArgs e) => await SearchCatalogViewAsync(true);
     private async void CatalogQuery_KeyDown(object sender, KeyEventArgs e) { if (e.Key == Key.Enter) { e.Handled = true; await SearchCatalogViewAsync(false); } }
-    private void Catalog_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateControls();
+    private void Catalog_SelectionChanged(object sender, SelectionChangedEventArgs e) => SelectionControlsChanged();
     private async void Catalog_DoubleClick(object sender, MouseButtonEventArgs e)
     {
         var source = e.OriginalSource as DependencyObject;
@@ -81,14 +80,17 @@ public partial class MainWindow
     }
     private void ShowCatalogItems(IEnumerable<CatalogItem> items, bool append = false)
     {
-        _catalogShowing = true; _tracks.Clear();
+        _catalogShowing = true;
+        if (_tracks.Count != 0) _tracks.Clear();
         TracksList.Visibility = Visibility.Collapsed; CatalogList.Visibility = Visibility.Visible;
         CatalogList.ItemsSource = _catalogItems;
-        if (!append) _catalogItems.Clear();
+        if (!append) CatalogList.SelectedIndex = -1;
         var snapshot = CurrentCatalogItems(items, includeCreatedPlaylists: _section == "playlists");
-        ApplyOfflineStates(snapshot.Select(item => item.Track).OfType<TrackRow>());
-        foreach (var item in snapshot) _catalogItems.Add(item);
-        GroupCatalogResults();
+        var pageTracks = snapshot.Select(item => item.Track).OfType<TrackRow>();
+        if (append && _offlineMarksCts is not null)
+            pageTracks = _catalogItems.Select(item => item.Track).OfType<TrackRow>().Concat(pageTracks);
+        ApplyOfflineStates(pageTracks);
+        ApplyCatalogResults(snapshot, append);
         FilterBox.IsEnabled = false; FilterHint.Text = "Дважды нажмите на результат, чтобы открыть";
         PlaySelectionButton.Content = "Открыть";
         UpdateCount();
@@ -247,18 +249,20 @@ public partial class MainWindow
         _applyingPlaylistSelection = true;
         try
         {
-            TracksList.UnselectAll();
             _playlistSelections.Clear();
-            if (selection.Length > 0)
+            if (selection.Length == 0) TracksList.UnselectAll();
+            else
             {
                 var visible = new HashSet<TrackRow>(TracksList.Items.OfType<TrackRow>(), ReferenceEqualityComparer.Instance);
+                var selected = new List<TrackRow>(selection.Length);
                 foreach (var choice in selection)
                 {
                     if (!visible.Contains(choice.Row)) continue;
-                    TracksList.SelectedItems.Add(choice.Row);
+                    selected.Add(choice.Row);
                     _playlistSelections[choice.Row] = choice;
                     _playlistSelectionOrdinal = Math.Max(_playlistSelectionOrdinal, choice.Ordinal);
                 }
+                RestoreOrderedTrackSelection(selected.ToArray());
             }
             _deferredPlaylistSelections = deferred;
             foreach (var choice in deferred) _playlistSelectionOrdinal = Math.Max(_playlistSelectionOrdinal, choice.Ordinal);
@@ -371,14 +375,23 @@ public partial class MainWindow
             var rows = await _api.GetTracksAsync(session, [new LikedId(item.Id, item.AlbumId)], 0, token);
             if (!isCurrent()) return;
             ShowRows(rows);
+            // A cold or busy index can still be resolving this exact track.
+            // Its offline copy may be the only playable source.
+            if (_offlineMarksCts is not null && _offlineMarksTask is { IsCompleted: false } marks)
+            {
+                await marks.WaitAsync(token);
+                if (!isCurrent()) return;
+            }
             var playable = rows.FirstOrDefault(row => row.CanPlay);
             SetStatus(playable is null ? "Этот трек недоступен для воспроизведения." : $"Загружено {rows.Count:N0} треков", playable is null);
-            if (play && playable is not null && playback == CurrentCatalogPlaybackIntent()) await PlayTrackAsync(playable);
+            if (play && playable is not null && playback == CurrentCatalogPlaybackIntent()
+                && await PrepareRowActivationAsync() && isCurrent()) await PlayTrackAsync(playable);
         });
     }
 
-    private (int Playback, long Queue, long Advance, long Pause, bool Playing) CurrentCatalogPlaybackIntent()
-        => (_playbackGeneration, _playbackQueue.Version, _advanceOperation, _wavePauseRevision, _player.IsPlaying);
+    private (int Playback, long Queue, long Advance, long Pause, bool Playing, long Row, Task Manual) CurrentCatalogPlaybackIntent()
+        => (_playbackGeneration, _playbackQueue.Version, _advanceOperation, _wavePauseRevision, _player.IsPlaying,
+            _rowActivationVersion, _manualQueueAdmissionTail);
 
     private async void MoreArtist_Click(object sender, RoutedEventArgs e)
     {
@@ -389,7 +402,7 @@ public partial class MainWindow
         {
             var rows = await _api.GetArtistTracksAsync(session, artist.Id, page, token);
             if (!isCurrent()) return;
-            ApplyOfflineStates(rows);
+            ApplyOfflineStates(_offlineMarksCts is null ? rows : _tracks.Concat(rows));
             foreach (var row in rows)
             {
                 row.IsPlaying = _player.HasSource && _current?.RequestId == row.RequestId;
@@ -470,7 +483,8 @@ public partial class MainWindow
                     ProtectReconciledPlaylistSelection(_playbackQueue.CurrentOccurrenceToken);
             }
         }
-        else ApplySection("playlist-detail", details.Title, closeSettings: false);
+        else if (!_restoringBrowse || _section != "playlist-detail")
+            ApplySection("playlist-detail", details.Title, closeSettings: false);
         CatalogSearchPanel.Visibility = Visibility.Collapsed;
         CreatePlaylistButton.Visibility = Visibility.Collapsed;
         _activePlaylist = details; CollectionTitle.Text = details.Title;

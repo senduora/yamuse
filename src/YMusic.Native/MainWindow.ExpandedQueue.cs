@@ -259,7 +259,7 @@ public partial class MainWindow
             && _expandedQueueAccountGeneration == _accountGeneration && _expandedQueueVersion == _playbackQueue.Version
             && ReferenceEquals(row.Items, _playbackQueue.Items) && row.Index >= 0 && row.Index < _playbackQueue.Items.Count
             && ReferenceEquals(row.Track, _playbackQueue.Items[row.Index]);
-        if (!OwnsRow()) return;
+        if (!OwnsRow() || !await PrepareRowActivationAsync() || !OwnsRow()) return;
         if (!CanNavigateToTrack(row.Track, requireExactOfflineVariant: true))
         {
             await RetryExactOfflineRowAsync(row.Track, allowUnavailableCatalog: true, OwnsRow, PlayAsync);

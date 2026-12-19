@@ -9,6 +9,7 @@ namespace YMusic.Native;
 public partial class App : Application
 {
     internal static string DataDirectory => BrandPaths.Current.DataDirectory;
+    internal InstanceActivation? Activation { get; init; }
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -45,6 +46,7 @@ public partial class App : Application
             };
         }
         window.Show();
+        Activation?.Attach(window);
     }
     internal static InstanceLease? TryAcquireProfileInstance(string legacyName = BrandPaths.LegacyInstanceMutex, string? profileName = null)
     {

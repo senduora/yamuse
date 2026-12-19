@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
 using YMusic.Native;
@@ -131,7 +130,7 @@ internal static partial class Program
         R4Set(f.Window, "TracksList", list); R4Set(f.Window, "_offline", library);
         R4Set(f.Window, "_tracks", new TrackRows()); R4Set(f.Window, "_favoritesCache", new List<TrackRow>());
         R4Set(f.Window, "_waveTracks", new List<TrackRow>()); R4Set(f.Window, "_playbackQueue", new PlaybackQueue());
-        R4Set(f.Window, "_catalogItems", new ObservableCollection<CatalogItem>()); R4Set(f.Window, "_homeSections", Array.Empty<HomeSection>());
+        R4Set(f.Window, "_catalogItems", new BatchRows<CatalogItem>()); R4Set(f.Window, "_homeSections", Array.Empty<HomeSection>());
         R4Set(f.Window, "_deletedUntilFavoritesRefresh", new HashSet<string>(StringComparer.Ordinal));
         foreach (var name in new[] { "StatusText", "WaveStatus", "HomeStatus", "ArtistStatus" }) R4Set(f.Window, name, new TextBlock());
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -507,6 +507,9 @@ public partial class MainWindow
             _collectionsSearch = previous.CollectionsSearch; CatalogQuery.Text = previous.Query;
             CatalogType.SelectedItem = CatalogType.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == previous.SearchCategory);
             MoreCatalogButton.IsEnabled = previous.Section == "search" && previous.IsCatalog && previous.SearchHasMore;
+            // Rebuild the view under its saved filter before resolving the
+            // selection and scroll offset, including after debounced input.
+            SetTrackFilter(previous.Filter);
             if (previous.Section == "home") ShowHomeSections(_homeSections);
             else if (previous.Section == "artist-detail")
             {
@@ -526,9 +529,6 @@ public partial class MainWindow
             }
             else if (previous.Section is "queue" or "queue-history")
             {
-                FilterBox.Text = previous.Filter;
-                _filterTimer.Stop();
-                _query = previous.Filter.Trim();
                 if (previous.Section == "queue") ShowQueueRows();
                 else ShowQueueHistoryRows();
             }
@@ -539,7 +539,6 @@ public partial class MainWindow
                 if (previous.Section == "artist-tracks") ShowArtistPagination(previous.ArtistHasMore);
             }
             CatalogSearchPanel.Visibility = previous.SearchVisible ? Visibility.Visible : Visibility.Collapsed;
-            if (previous.Section is not ("queue" or "queue-history")) FilterBox.Text = previous.Filter;
             var list = previous.IsCatalog ? (ListBox)CatalogList : TracksList;
             var early = previous.EarlyPlaylistSelection;
             if (early is not null && !ReferenceEquals(early.EditKey, _pendingPlaylistTrackEdit?.SelectionKey)) early = null;

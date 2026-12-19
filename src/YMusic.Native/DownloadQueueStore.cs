@@ -511,11 +511,15 @@ internal sealed class DownloadQueueStore
     private static IReadOnlyList<DownloadPlaylistOccurrence> CapturePlaylistOccurrences(PlaylistDetails playlist, DownloadEntrySnapshot[] entries,
         IReadOnlySet<TrackRow>? markedV2Rows)
     {
-        var byId = new Dictionary<string, PlaybackTrackState>(StringComparer.Ordinal);
+        var byId = new Dictionary<string, PlaybackTrackState>(entries.Length, StringComparer.Ordinal);
         foreach (var entry in entries)
             if (!byId.TryAdd(entry.Track.Id, entry.Track)) throw new JsonException();
-        var repeated = playlist.Tracks.GroupBy(track => track.Id, StringComparer.Ordinal)
-            .Where(group => group.Skip(1).Any()).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
+        // This snapshot is captured on the dispatcher. Only repeated IDs
+        // need covers for every occurrence, including the first one.
+        var seen = new HashSet<string>(playlist.Tracks.Count, StringComparer.Ordinal);
+        var repeated = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in playlist.Tracks)
+            if (!seen.Add(row.Id)) repeated.Add(row.Id);
         var occurrences = new List<DownloadPlaylistOccurrence>();
         for (var i = 0; i < playlist.Tracks.Count; i++)
         {
@@ -705,15 +709,19 @@ internal sealed class DownloadQueueStore
     };
     private static IReadOnlyList<ArtistReference> CopyArtists(IReadOnlyList<ArtistReference>? artists)
     {
-        if (artists is null || artists.Any(artist => artist is null)) throw new JsonException();
-        return Array.AsReadOnly(artists.Select(artist => new ArtistReference(artist.Id, artist.Name)).ToArray());
+        // ArtistReference is a sealed immutable pair of strings. Only the
+        // containing collection can change after capture.
+        if (artists is null) throw new JsonException();
+        var copy = artists.ToArray();
+        if (Array.Exists(copy, artist => artist is null)) throw new JsonException();
+        return Array.AsReadOnly(copy);
     }
     private static void Validate(DownloadQueueSnapshot snapshot)
     {
         if (snapshot.Version is not (LegacyVersion or PriorCompactVersion or CurrentVersion) || !ValidId(snapshot.AccountUid) || snapshot.SavedUtc == default
             || snapshot.SavedUtc.Offset != TimeSpan.Zero || !ValidText(snapshot.Label) || !Enum.IsDefined(snapshot.Quality)
             || snapshot.Entries is null || snapshot.Entries.Count > MaximumEntries) throw new JsonException();
-        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var ids = new HashSet<string>(snapshot.Entries.Count, StringComparer.Ordinal);
         foreach (var entry in snapshot.Entries)
         {
             if (entry is null || entry.Track is not { } track || !ValidSavedTrack(track) || !ids.Add(track.Id)
@@ -761,13 +769,26 @@ internal sealed class DownloadQueueStore
         && (metadata.Artists is null || ValidArtists(metadata.Artists));
     private static bool ValidArtists(IReadOnlyList<ArtistReference>? artists) => artists is { Count: <= 100 }
         && artists.All(artist => artist is not null && ValidId(artist.Id) && ValidText(artist.Name));
-    private static bool ValidId(string? value) => value is { Length: > 0 and <= 512 }
-        && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+    private static bool ValidId(string? value) => ValidIdCharacters(value.AsSpan());
+    private static bool ValidIdCharacters(ReadOnlySpan<char> value)
+    {
+        if (value.Length is 0 or > 512) return false;
+        foreach (var c in value)
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) return false;
+        return true;
+    }
     private static bool ValidKey(string? value) => value is { Length: > 0 and <= 512 }
         && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or ':' or '.');
     private static bool ValidRequestId(string? value, string id) => value == id || value is { Length: <= 1025 }
-        && value.StartsWith(id + ":", StringComparison.Ordinal) && ValidId(value[(id.Length + 1)..]);
-    private static bool ValidText(string? value) => value is { Length: <= 4096 } && !value.Any(char.IsControl);
+        && value.Length > id.Length && value[id.Length] == ':' && value.StartsWith(id, StringComparison.Ordinal)
+        && ValidIdCharacters(value.AsSpan(id.Length + 1));
+    private static bool ValidText(string? value)
+    {
+        if (value is null || value.Length > 4096) return false;
+        foreach (var c in value)
+            if (char.IsControl(c)) return false;
+        return true;
+    }
     private sealed class StoreState { internal long Revision, PublishedRevision; }
     private sealed class BoundedJsonStream(bool measureOnly = false) : MemoryStream
     {

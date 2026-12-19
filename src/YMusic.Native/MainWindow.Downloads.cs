@@ -8,16 +8,47 @@ namespace YMusic.Native;
 public partial class MainWindow
 {
     private void ApplyOfflineStates(IEnumerable<TrackRow> tracks)
+        => ReadTrackStates(tracks, displayOnly: true);
+
+    private void ReadTrackStates(IEnumerable<TrackRow> tracks, bool displayOnly)
     {
         var snapshot = tracks as TrackRow[] ?? tracks.ToArray();
+        if (snapshot.Length == 0) return;
         ApplyTrackLikeStates(snapshot);
-        if (snapshot.Length > BackgroundOfflineThreshold) { QueueOfflineMarks(snapshot); return; }
         try
         {
-            ApplyOfflineMarks(ReadOfflineMarks(snapshot, _lifetime.Token, CurrentOfflineDownloadChecks));
+            OfflineMark[] Read() => ReadOfflineMarks(snapshot, _lifetime.Token, CurrentOfflineDownloadChecks);
+            if (!displayOnly) ApplyOfflineMarks(Read());
+            else if (snapshot.Length <= BackgroundOfflineThreshold
+                && _offline.TryReadForDisplay(false, Read, out var marks)) ApplyOfflineMarks(marks);
+            else QueueOfflineMarks(snapshot);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or MusicException)
         { _diagnostics.LastErrorType = "OfflineIndex:" + ex.GetType().Name; SetStatus("Не удалось прочитать отметки скачанного. Аудиофайлы сохранены.", true); }
+    }
+    private async Task RefreshSavedOfflineMarksAsync(string id)
+    {
+        // A transfer is an incremental update. It must not cancel the scan of
+        // the rest of the current page, or wait on a publishing worker on the UI.
+        var rows = KnownTrackRows(id).ToArray();
+        if (rows.Length == 0) return;
+        ApplyTrackLikeStates(rows);
+        var epoch = _offlineViewEpoch;
+        var checks = CurrentOfflineDownloadChecks;
+        var account = _accountGeneration;
+        var token = _lifetime.Token;
+        try
+        {
+            var marks = await Task.Run(() => ReadOfflineMarks(rows, token, checks), token);
+            // The queue admits each ID once. A simultaneous save of another
+            // track cannot invalidate these rows. Removal or account change can.
+            if (!_closed && !_offlineMaintenance && account == _accountGeneration && epoch == _offlineViewEpoch
+                && ReferenceEquals(checks, CurrentOfflineDownloadChecks))
+                ApplyOfflineMarks(marks);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException)
+        { _diagnostics.LastErrorType = "OfflineMarks:" + error.GetType().Name; }
     }
     private static string OfflineQuality(OfflineItem item) => OfflineLibrary.QualityLabel(item).Replace("-MP4", "");
     private void RefreshDownloadedMarks()
@@ -63,6 +94,17 @@ public partial class MainWindow
         FavoritesWaveButton.Visibility = isFavorites ? Visibility.Visible : Visibility.Collapsed;
         FavoritesWaveButton.IsEnabled = _session is not null;
         AutoFavoritesCheckBox.Visibility = isFavorites ? Visibility.Visible : Visibility.Collapsed;
+        if (isFavorites && _session is null && _favoritesCache.Count == 0)
+        {
+            // Sign-out replaces the account token before the final UpdateCount.
+            // Do not schedule a fresh lookup for an empty, signed-out collection.
+            InvalidatePlaylistStatus();
+            PlaylistActions.Visibility = Visibility.Collapsed;
+            DownloadPlaylistButton.Visibility = Visibility.Collapsed;
+            DownloadPlaylistButton.IsEnabled = false;
+            PlaylistDownloadText.Text = "";
+            return;
+        }
         if (isFavorites && _session is not null) PlaylistActions.Visibility = Visibility.Visible;
         if (CurrentDownloadPlaylist() is not { } playlist) { DownloadPlaylistButton.Visibility = Visibility.Collapsed; return; }
         var favorites = _section == "favorites";
@@ -86,9 +128,10 @@ public partial class MainWindow
         try
         {
             var title = favorites ? "Мне нравится" : "плейлист";
-            var state = playlist.Tracks.Count > BackgroundOfflineThreshold || favorites && _libraryCts is not null
-                ? LargePlaylistStatus(playlist) : _offline.InspectPlaylistStatus(playlist.Owner, playlist.Kind, playlist.Tracks,
-                    _lifetime.Token, CurrentOfflineDownloadChecks);
+            OfflinePlaylistStatus Read() => _offline.InspectPlaylistStatus(playlist.Owner, playlist.Kind, playlist.Tracks,
+                _lifetime.Token, CurrentOfflineDownloadChecks);
+            var state = playlist.Tracks.Count <= BackgroundOfflineThreshold && !(favorites && _libraryCts is not null)
+                && _offline.TryReadForDisplay(true, Read, out var immediate) ? immediate : LargePlaylistStatus(playlist);
             if (state is null)
             {
                 DownloadPlaylistButton.Content = $"↓ Скачать {title} целиком";
@@ -265,13 +308,13 @@ public partial class MainWindow
             try
             {
                 await PersistDownloadQueueAsync(force: true);
-                await _offline.RecoverPendingAsync(cts.Token);
-                cts.Token.ThrowIfCancellationRequested();
+                await _offline.RecoverPendingAsync(cts.Token, backgroundProbe: true);
                 // Estimate the initial transfer cohort by metadata. Workers add
                 // damaged candidates to the cohort after verification and before
                 // opening audio, without hashing newly selected rows twice.
                 var work = await Task.Run(() =>
                 {
+                    cts.Token.ThrowIfCancellationRequested();
                     var lookup = _offline.CaptureTrackLookup();
                     return selected.Where(entry =>
                     {
@@ -284,12 +327,15 @@ public partial class MainWindow
                 cts.Token.ThrowIfCancellationRequested();
                 if (accountGeneration != _accountGeneration) { SuspendDownloadQueueForAccountChange(); cts.Token.ThrowIfCancellationRequested(); }
                 likelyTransfers = work.ToHashSet();
-                operation = new CompactDownloadOperation(work, playlist, accountGeneration, () => RefreshCompactDownloadAction());
+                operation = new CompactDownloadOperation(work, playlist, accountGeneration, () =>
+                {
+                    if (!_applyingDownloadProgress) RefreshCompactDownloadAction();
+                });
                 _compactDownloadOperation = operation;
                 RefreshDownloadActivity();
                 if (rememberPlaylist && playlist is not null)
                 {
-                    await _offline.RememberPlaylistAsync(playlist, playlistQuality, cts.Token);
+                    await Task.Run(() => _offline.RememberPlaylistAsync(playlist, playlistQuality, cts.Token), cts.Token);
                     offlineChanged = true;
                 }
                 // Cached batches hold the library write lock while hashing. Give new
@@ -486,6 +532,7 @@ public partial class MainWindow
                 try
                 {
                     entry.Begin();
+                    _downloadActionsDirty = true;
                     // Automatic favorites synchronization only fills missing
                     // tracks; read the full checksum only for real reuse.
                     if (verified.Unavailable is not null) throw verified.Unavailable;
@@ -525,14 +572,17 @@ public partial class MainWindow
                     var transferred = false;
                     var progress = new DownloadProgressSink(() => { Volatile.Write(ref transferred, true); dispatch.Request(); });
                     _downloadProgress[entry] = progress;
-                    var saved = await _offline.SaveAsync(track, audio, entryToken, progress, recheckQuality: true);
+                    // Uncontended storage gates complete synchronously. Start
+                    // before the first index read on a worker, even in that case.
+                    var saved = await Task.Run(() => _offline.SaveAsync(track, audio, entryToken, progress,
+                        recheckQuality: true), entryToken);
                     _offlineSaveRevision++;
                     offlineChanged = true;
                     // A concurrent same-key Save may supply an already committed
                     // file without any media transfer by this run.
                     if (!Volatile.Read(ref transferred)) operation.Exclude(entry);
                     entry.Complete(saved.Bytes);
-                    ApplyOfflineStates(KnownTrackRows(track.Id));
+                    await RefreshSavedOfflineMarksAsync(track.Id);
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
                 catch (OperationCanceledException) when (entryToken.IsCancellationRequested) { entry.SetState(DownloadEntryState.Paused); }
@@ -832,7 +882,7 @@ public partial class MainWindow
         RefreshMaintenanceActions();
         try
         {
-            await _offline.RecoverPendingAsync(_lifetime.Token);
+            await _offline.RecoverPendingAsync(_lifetime.Token, backgroundProbe: true);
             if (!IsCurrentRemoval()) return;
             if (protectsCheckpoint && _downloadQueueStore is { } store && accountUid is not null)
             {
@@ -869,7 +919,8 @@ public partial class MainWindow
             _deletedUntilFavoritesRefresh.Add(track.Id);
             if (_downloadTask is { } task) await task;
             if (!IsCurrentRemoval()) return;
-            await ReleaseOfflinePlaybackAsync(track.Id);
+            await ReleaseOfflinePlaybackAsync(track.Id, IsCurrentRemoval);
+            if (!IsCurrentRemoval()) return;
             var result = await _offline.RemoveTrackAsync(track.Id, _lifetime.Token);
             if (IsCurrentRemoval() && !result.HasRetainedIndexEntries)
             {
@@ -893,7 +944,9 @@ public partial class MainWindow
                 }
             }
             RefreshDownloadCenter(); _ = RefreshDownloadStorageAsync();
-            RefreshOfflineView(); RefreshDownloadedMarks();
+            await RefreshOfflineViewAfterRemovalAsync();
+            if (_closed) return;
+            RefreshDownloadedMarks();
             SetStatus(RemovalStatus(result) + (_autoFavoritesEnabled && !protectsCheckpoint && CanRestartAutoFavoritesAfterRemoval()
                 && !_deletedUntilConfirmedLike.Contains(track.Id)
                 ? " · автоскачивание вернёт трек после следующего обновления избранного" : ""), result.Preserved + result.Failed > 0);
@@ -923,9 +976,10 @@ public partial class MainWindow
         RefreshMaintenanceActions();
         try
         {
-            await _offline.RecoverPendingAsync(_lifetime.Token);
+            await _offline.RecoverPendingAsync(_lifetime.Token, backgroundProbe: true);
             if (_closed || _closeCommitInProgress || _offlineMaintenance || _cacheMaintenance) return;
-            var count = _offline.Read().Count;
+            var count = await Task.Run(() => _offline.Read().Count, _lifetime.Token);
+            if (_closed || _closeCommitInProgress || _offlineMaintenance || _cacheMaintenance) return;
             if (MessageBox.Show(this, $"Удалить всю скачанную музыку ({count} сохранённых версий) и локальные снимки плейлистов?\n\nАвтоскачивание «Мне нравится» будет выключено. Посторонние и изменённые файлы останутся.", "Очистить скачанное", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { return; }
@@ -964,10 +1018,10 @@ public partial class MainWindow
             _deletedUntilFavoritesRefresh.Clear(); _deletedUntilConfirmedLike.Clear();
             if (accountUid is not null) _clearFavoritesAdmission = (admissionRevision, accountGeneration, accountUid);
             if (_downloadTask is { } task) await task;
-            await _offline.RecoverPendingAsync(_lifetime.Token);
+            await _offline.RecoverPendingAsync(_lifetime.Token, backgroundProbe: true);
             await ReleaseOfflinePlaybackAsync(null);
-            var result = await _offline.ClearAsync(_lifetime.Token, new Progress<OfflineCleanupProgress>(progress =>
-            { if (maintenanceGeneration == _maintenanceGeneration) ReportOfflineCleanup(progress); }));
+            using var progress = new CleanupProgress(this, maintenanceGeneration);
+            var result = await _offline.ClearAsync(_lifetime.Token, progress);
             // The cleared queue stays suspended; enabling automatic favorites
             // may start a fresh batch without reviving the removed work.
             if (!_closed && admissionRevision == _downloadQueueAdmissionRevision
@@ -978,7 +1032,9 @@ public partial class MainWindow
                 resumeAutoFavorites = _autoFavoritesEnabled;
             }
             RefreshDownloadCenter(); _ = RefreshDownloadStorageAsync();
-            RefreshOfflineView(); RefreshDownloadedMarks();
+            await RefreshOfflineViewAfterRemovalAsync();
+            if (_closed) return;
+            RefreshDownloadedMarks();
             SetStatus(RemovalStatus(result) + (_autoFavoritesEnabled ? "" : " · автоскачивание выключено"), result.Preserved + result.Failed > 0);
             ShowMaintenance(RemovalStatus(result), 100);
         }
@@ -1016,10 +1072,13 @@ public partial class MainWindow
             _settingsInitializing = settingsInitializing;
         }
     }
-    private Task ReleaseOfflinePlaybackAsync(string? trackId)
+    private async Task ReleaseOfflinePlaybackAsync(string? trackId, Func<bool>? isCurrent = null)
     {
-        var paths = _offline.Read().Where(i => trackId is null || i.Id == trackId)
-            .Select(i => _offline.ResolvePath(i.FileName)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var token = _lifetime.Token;
+        var paths = await Task.Run(() => _offline.Read().Where(i => trackId is null || i.Id == trackId)
+            .Select(i => _offline.ResolvePath(i.FileName)).ToHashSet(StringComparer.OrdinalIgnoreCase), token);
+        token.ThrowIfCancellationRequested();
+        if (isCurrent?.Invoke() == false) return;
         if (_pendingOfflinePlayback is { } pending && (trackId is null || trackId == pending.TrackId))
             pending.Request.Cancel();
         if ((_preloadIdentity?.LocalSource is { Bytes: not null } pendingPrepared && paths.Contains(pendingPrepared.Path))
@@ -1041,19 +1100,37 @@ public partial class MainWindow
             }
             UpdateProgress(); UpdateControls();
         }
-        return _player.WaitForClosedLocalSourcesAsync(paths).WaitAsync(_lifetime.Token);
+        await _player.WaitForClosedLocalSourcesAsync(paths).WaitAsync(token);
     }
     private static string RemovalStatus(OfflineRemovalResult result) => $"Удалено аудиофайлов: {result.Removed}" + (result.Preserved > 0 ? $" · пропущено: {result.Preserved} (файл изменён, отсутствует или является ссылкой)" : "") + (result.Failed > 0 ? $" · ошибок удаления: {result.Failed}" : "");
-    private void RefreshOfflineView()
+    private async Task RefreshOfflineViewAfterRemovalAsync()
     {
+        if (_closed || !IsOfflineSection(_section)) return;
+        var view = _viewGeneration;
+        var account = _accountGeneration;
+        var token = _lifetime.Token;
         var checks = CurrentOfflineDownloadChecks;
-        if (_section == "offline") ShowRows(_offline.Tracks(checks));
-        else if (_section == "offline-playlists") ShowCatalogItems(ReadOfflinePlaylists(_lifetime.Token, checks));
+        bool Current() => !_closed && view == _viewGeneration && account == _accountGeneration
+            && ReferenceEquals(checks, CurrentOfflineDownloadChecks) && !token.IsCancellationRequested;
+        // This refresh owns maintenance. The normal navigation reader would
+        // wait for that same operation to finish.
+        if (_section == "offline")
+        {
+            var rows = await Task.Run(() => _offline.Tracks(checks), token);
+            if (Current()) RefreshOfflineRows(rows, playlist: false);
+        }
+        else if (_section == "offline-playlists")
+        {
+            var cards = await Task.Run(() => ReadOfflinePlaylists(token, checks), token);
+            if (Current()) RefreshOfflineCards(cards);
+        }
         else if (_section == "offline-playlist-detail" && _viewedOfflinePlaylist is { } playlist)
         {
-            var view = ReadOfflinePlaylist(playlist.Owner, playlist.Kind, CollectionTitle.Text, _lifetime.Token, checks);
-            CollectionTitle.Text = view.Title;
-            ShowRows(view.Rows);
+            var title = CollectionTitle.Text;
+            var details = await Task.Run(() => ReadOfflinePlaylist(playlist.Owner, playlist.Kind, title, token, checks), token);
+            if (!Current() || playlist != _viewedOfflinePlaylist) return;
+            CollectionTitle.Text = details.Title;
+            RefreshOfflineRows(details.Rows, playlist: true);
         }
     }
     private async void OfflinePlaylists_Click(object sender, RoutedEventArgs e)
@@ -1221,8 +1298,9 @@ public partial class MainWindow
         _updatingTrackRows = true;
         try
         {
-            foreach (var row in restored)
-                if (visible.Contains(row)) TracksList.SelectedItems.Add(row);
+            // ShowRows can already have selected the current playback source.
+            RestoreOrderedTrackSelection(TracksList.SelectedItems.Cast<TrackRow>().Concat(restored.Where(visible.Contains))
+                .Distinct().ToArray());
         }
         finally { _updatingTrackRows = false; }
         UpdateControls();
@@ -1294,7 +1372,7 @@ public partial class MainWindow
             T result;
             try
             {
-                await _offline.RecoverPendingAsync(token);
+                await _offline.RecoverPendingAsync(token, backgroundProbe: true);
                 if (!isCurrent()) return;
                 if (epoch != _offlineViewEpoch) continue;
                 // A deliberate open retries only temporary refusals. An earlier

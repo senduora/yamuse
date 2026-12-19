@@ -5,6 +5,18 @@
     <Geometry x:Key="PlaybackContextGeometry">M 3,4 H 15 M 3,8 H 12 M 3,12 H 9 M 15,11 V 19 M 11,15 L 15,11 L 19,15</Geometry>
     <local:CatalogGroupLabel x:Key="CatalogGroupLabel"/>
     <local:TrackRowPlaybackHighlight x:Key="TrackRowPlaybackHighlight"/>
+    <local:QueueTrackNumber x:Key="QueueTrackNumberConverter"/>
+    <DataTemplate x:Key="SourceTrackNumber"><TextBlock x:Name="TrackRowNumber" Text="{Binding Number}" Foreground="{DynamicResource MutedBrush}" FontSize="12"/></DataTemplate>
+    <DataTemplate x:Key="QueueTrackNumberCell">
+      <TextBlock x:Name="TrackRowNumber" Foreground="{DynamicResource MutedBrush}" FontSize="12">
+        <TextBlock.Text>
+          <MultiBinding Converter="{StaticResource QueueTrackNumberConverter}">
+            <Binding Path="(ItemsControl.AlternationIndex)" RelativeSource="{RelativeSource AncestorType=ListViewItem}"/>
+            <Binding Path="QueueViewIndices" RelativeSource="{RelativeSource AncestorType=local:MainWindow}"/>
+          </MultiBinding>
+        </TextBlock.Text>
+      </TextBlock>
+    </DataTemplate>
     <Style x:Key="ArtistLink" TargetType="Button" BasedOn="{StaticResource TextLink}">
       <Setter Property="Padding" Value="0,2,0,2"/><Setter Property="FontSize" Value="13"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="ToolTip" Value="Открыть исполнителя"/>
@@ -258,7 +270,7 @@
           </ListView.ItemContainerStyle>
           <ListView.View>
             <GridView AllowsColumnReorder="False">
-              <GridViewColumn x:Name="TrackNumberColumn" Width="40"><GridViewColumn.Header><GridViewColumnHeader Content="#" Tag="Original" Click="TrackSort_Click" Cursor="Hand" Padding="10,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Number}" Foreground="{DynamicResource MutedBrush}" FontSize="12"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
+              <GridViewColumn x:Name="TrackNumberColumn" Width="40" CellTemplate="{StaticResource SourceTrackNumber}"><GridViewColumn.Header><GridViewColumnHeader Content="#" Tag="Original" Click="TrackSort_Click" Cursor="Hand" Padding="10,10"/></GridViewColumn.Header></GridViewColumn>
               <GridViewColumn x:Name="TrackStatusColumn" Width="66"><GridViewColumn.Header><GridViewColumnHeader Content="♡   ↓" Tag="Downloaded" Click="TrackSort_Click" Cursor="Hand" Padding="3,10" ToolTip="Сортировать по наличию скачанного трека"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate><ContentControl Content="{Binding}" ContentTemplate="{StaticResource TrackStatusBadges}"/></DataTemplate></GridViewColumn.CellTemplate></GridViewColumn>
               <GridViewColumn x:Name="TrackTitleColumn" Width="270"><GridViewColumn.Header><GridViewColumnHeader Content="НАЗВАНИЕ" Tag="Title" Click="TrackSort_Click" Cursor="Hand" Padding="10,10"/></GridViewColumn.Header><GridViewColumn.CellTemplate><DataTemplate>
                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="43"/><ColumnDefinition Width="*"/><ColumnDefinition Width="30"/></Grid.ColumnDefinitions>

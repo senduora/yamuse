@@ -85,6 +85,65 @@ internal sealed partial class OfflineLibrary : IDisposable
     }
     public IReadOnlyList<OfflineItem> Read() => IsAvailable ? LoadLibrary().Items : [];
 
+    // Do the initial wait and any cold parse off the dispatcher, before a
+    // selection changes the queue. This does not admit a file for playback.
+    // The actual command still rechecks the content and the exact occurrence.
+    internal Task PreparePlaybackIndexAsync()
+    {
+        if (TryUseDisplayIndex(false, static () => true, out _, allowParsed: true)) return Task.CompletedTask;
+        return Task.Run(() => { _ = LoadPlaybackLibrary(); });
+    }
+
+    // A short album can still require a multi-megabyte library parse. Never
+    // queue the dispatcher behind an index reader, recovery probe or writer.
+    // This is a scheduling hint only. The normal guarded read and content
+    // validation are required on both paths, including after an external edit.
+    internal bool TryReadForDisplay<T>(bool playlists, Func<T> read, out T result)
+        => TryUseDisplayIndex(playlists, read, out result, allowParsed: false);
+
+    private bool TryUseDisplayIndex<T>(bool playlists, Func<T> read, out T result, bool allowParsed)
+    {
+        const int maxInlineBytes = 256 * 1024;
+        result = default!;
+        if (!IsAvailable) { result = read(); return true; }
+        if (DirectoryPath.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+        var recovery = false; var cache = false; var publishing = false;
+        try
+        {
+            Monitor.TryEnter(_directoryState.RecoverySync, ref recovery);
+            if (!recovery) return false;
+            Monitor.TryEnter(_cacheLock, ref cache);
+            if (!cache || !allowParsed && _libraryCache?.Stamp.Length > maxInlineBytes
+                || playlists && _playlistCache?.Stamp.Length > maxInlineBytes) return false;
+            Monitor.TryEnter(_directoryState.IndexPublicationSync, ref publishing);
+            if (!publishing) return false;
+            try
+            {
+                using var parents = HoldStorageParents(_indexPath);
+                if (parents.Complete && (Large(_indexPath) || playlists && Large(_playlistIndexPath))) return false;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException)
+            { return false; }
+            result = read();
+            return true;
+        }
+        finally
+        {
+            if (publishing) Monitor.Exit(_directoryState.IndexPublicationSync);
+            if (cache) Monitor.Exit(_cacheLock);
+            if (recovery) Monitor.Exit(_directoryState.RecoverySync);
+        }
+
+        bool Large(string path)
+        {
+            using var file = OpenIndex(path);
+            if (file is null || RandomAccess.GetLength(file) <= maxInlineBytes) return false;
+            // Revision is only a hint to avoid a redundant warm-up for each
+            // Next/Previous. LoadLibrary never skips the full digest check.
+            return !allowParsed || _libraryCache?.Stamp.Revision is not { } cached || cached != IndexRevision(file);
+        }
+    }
+
     // Each lookup validates the index content and checks candidate file metadata.
     // Batch callers can share an index snapshot. Audio verification is separate.
     public OfflineItem? Find(TrackRow track)

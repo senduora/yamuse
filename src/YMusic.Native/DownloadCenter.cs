@@ -74,9 +74,23 @@ internal sealed class DownloadEntry(TrackRow track, AudioQuality? automaticFavor
     {
         VerifyAccess();
         if (!Active) return;
+        var oldBytes = Bytes; var oldTotal = TotalBytes;
         Bytes = Math.Max(Bytes, Math.Max(0, progress.Bytes));
         TotalBytes = progress.Total is > 0 ? Math.Max(Bytes, progress.Total.Value) : null;
-        State = DownloadEntryState.Downloading; Changed();
+        if (State != DownloadEntryState.Downloading)
+        {
+            State = DownloadEntryState.Downloading;
+            Changed();
+            return;
+        }
+        if (Bytes == oldBytes && TotalBytes == oldTotal) return;
+        // Byte counts are ephemeral. Avoid rebinding title, status, actions
+        // and collection metadata on every network report.
+        if (Bytes != oldBytes) PropertyChanged?.Invoke(this, BytesChanged);
+        if (TotalBytes != oldTotal) PropertyChanged?.Invoke(this, TotalChanged);
+        if (TotalBytes.HasValue != oldTotal.HasValue) PropertyChanged?.Invoke(this, IndeterminateChanged);
+        PropertyChanged?.Invoke(this, PercentChanged);
+        PropertyChanged?.Invoke(this, SizeChanged);
     }
     internal void Complete(long bytes)
     { VerifyAccess(); Bytes = Math.Max(0, bytes); TotalBytes = Bytes > 0 ? Bytes : null; SetState(DownloadEntryState.Completed); }
@@ -101,7 +115,10 @@ internal sealed class DownloadEntry(TrackRow track, AudioQuality? automaticFavor
     public event PropertyChangedEventHandler? PropertyChanged;
     private void VerifyAccess()
     { if (Environment.CurrentManagedThreadId != _ownerThread) throw new InvalidOperationException("Download entry mutations require their owning dispatcher thread."); }
-    private void Changed() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+    private static readonly PropertyChangedEventArgs AllChanged = new(null), BytesChanged = new(nameof(Bytes)),
+        TotalChanged = new(nameof(TotalBytes)), IndeterminateChanged = new(nameof(Indeterminate)),
+        PercentChanged = new(nameof(Percent)), SizeChanged = new(nameof(SizeText));
+    private void Changed() => PropertyChanged?.Invoke(this, AllChanged);
 }
 
 // All queue transitions belong to the window's dispatcher. The streaming progress
@@ -111,7 +128,8 @@ internal sealed class DownloadQueueState
     internal const string EmptyLabel = "Очередь пуста";
     internal const string EmptyNotice = "Выберите треки или скачайте плейлист целиком.";
     private readonly int _ownerThread = Environment.CurrentManagedThreadId;
-    public ObservableCollection<DownloadEntry> Entries { get; } = [];
+    private readonly BatchRows<DownloadEntry> _entries = new();
+    public ObservableCollection<DownloadEntry> Entries => _entries;
     private HashSet<DownloadEntry>? _membership;
     internal DownloadQueueState() => Entries.CollectionChanged += (_, _) => _membership = null;
     internal bool Contains(DownloadEntry entry) => (_membership ??= Entries.ToHashSet()).Contains(entry);
@@ -151,8 +169,7 @@ internal sealed class DownloadQueueState
         VerifyAccess();
         if (Running) throw new InvalidOperationException("A running download queue cannot be replaced.");
         var replaced = Entries.Count > 0;
-        ClearEntries();
-        foreach (var track in SelectWorkTracks(tracks)) AddEntry(new(track));
+        ReplaceEntries(SelectWorkTracks(tracks).Select(track => new DownloadEntry(track)).ToArray());
         Label = label; Suspended = false; FavoritesBatch = favoritesBatch;
         Notice = replaced ? "Показана новая очередь вместо предыдущей. Сохранённые файлы остаются в скачанном." : "Пауза сохраняет готовые треки. Незавершённый трек при продолжении скачивается заново.";
         StateChanged?.Invoke();
@@ -199,7 +216,9 @@ internal sealed class DownloadQueueState
         }
         var changed = added.Count > 0 || requeued.Count > 0;
         if (changed && !CanAdmitAutomaticChanges(added, requeued, quality, admit)) return DownloadQueueAppendResult.Rejected;
-        foreach (var entry in added) AddEntry(entry);
+        foreach (var entry in added) entry.PropertyChanged += EntryChanged;
+        if (added.Count == 1) _entries.Add(added[0]);
+        else _entries.AppendRange(added);
         foreach (var (entry, track) in requeued) entry.RequeueAutomaticFavorite(track, quality);
         if (completedCandidates is not null)
             foreach (var track in completed) completedCandidates.Add(track);
@@ -248,6 +267,7 @@ internal sealed class DownloadQueueState
         VerifyAccess();
         var pending = Entries.Where(entry => entry.AutomaticFavoriteQuality is not null && (entry.Attempts == 0 || entry.DeferredFavorite is not null)
             && entry.State is DownloadEntryState.Queued or DownloadEntryState.Paused).ToArray();
+        var removed = new HashSet<DownloadEntry>();
         foreach (var entry in pending)
         {
             if (entry.DeferredFavorite is not null)
@@ -257,8 +277,9 @@ internal sealed class DownloadQueueState
             }
             entry.PropertyChanged -= EntryChanged;
             entry.SetState(DownloadEntryState.Removed);
-            Entries.Remove(entry);
+            removed.Add(entry);
         }
+        if (removed.Count > 0) _entries.ReplaceAll(Entries.Where(entry => !removed.Contains(entry)).ToArray());
         if (pending.Length > 0) StateChanged?.Invoke();
         return pending.Length > 0;
     }
@@ -266,25 +287,30 @@ internal sealed class DownloadQueueState
     {
         VerifyAccess();
         if (Running) throw new InvalidOperationException("A running download queue cannot be restored.");
-        ClearEntries();
-        foreach (var item in restored.Entries)
+        ReplaceEntries(restored.Entries.Select(item =>
         {
             var entry = new DownloadEntry(item.Track, item.AutomaticFavoriteQuality);
             entry.Restore(item.State, item.Bytes, item.Attempts, item.Error, item.RemovedFromCollection,
                 item.SkipFavoritesDownload, item.DeferredFavorite, item.ResumeAutomaticallyOnStartup);
-            AddEntry(entry);
-        }
+            return entry;
+        }).ToArray());
         Label = restored.Label; FavoritesBatch = restored.FavoritesBatch; Suspended = false;
         Notice = CanResume || CanRetry
             ? "Очередь восстановлена на паузе. Нажмите «Продолжить»; готовые файлы не скачиваются повторно. Ошибки можно повторить отдельно."
             : "История загрузок восстановлена. Незавершённых загрузок нет.";
         StateChanged?.Invoke();
     }
-    private void ClearEntries()
-    { foreach (var entry in Entries) entry.PropertyChanged -= EntryChanged; Entries.Clear(); }
-    private void AddEntry(DownloadEntry entry)
-    { Entries.Add(entry); entry.PropertyChanged += EntryChanged; }
-    private void EntryChanged(object? sender, PropertyChangedEventArgs args) => StateChanged?.Invoke();
+    private void ReplaceEntries(DownloadEntry[] entries)
+    {
+        foreach (var entry in Entries) entry.PropertyChanged -= EntryChanged;
+        foreach (var entry in entries) entry.PropertyChanged += EntryChanged;
+        _entries.ReplaceAll(entries);
+    }
+    private void EntryChanged(object? sender, PropertyChangedEventArgs args)
+    {
+        // The checkpoint contains state and attempts, never partial bytes.
+        if (args.PropertyName is null) StateChanged?.Invoke();
+    }
     internal DownloadEntry[] BeginRun(bool retryFailed, IReadOnlySet<DownloadEntry>? resumeEntries = null)
     {
         VerifyAccess();
@@ -328,7 +354,7 @@ internal sealed class DownloadQueueState
         if (!Suspended)
         {
             if (HasPaused) Notice = "Очередь на паузе. Нажмите «Продолжить»: сохранённые треки не скачиваются повторно.";
-            else if (Entries.Any(e => e.State == DownloadEntryState.Failed && !e.SkipFavoritesDownload)) Notice = "Загрузка завершена с ошибками. Кнопка «Повторить неудачные» повторит только треки с ошибкой.";
+            else if (Entries.Any(e => e.State == DownloadEntryState.Failed && !e.SkipFavoritesDownload)) Notice = "Загрузка завершена с ошибками. Нажмите «Повторить», чтобы заново скачать только треки с ошибкой.";
             else if (Entries.Any(e => e.State == DownloadEntryState.Unavailable && !e.SkipFavoritesDownload)) Notice = "Доступные треки сохранены. Недоступные треки можно проверить после обновления каталога.";
             else if (Entries.Any(e => e.SkipFavoritesDownload)) Notice = "Треки, убранные из «Мне нравится», исключены из повторной загрузки.";
             else if (Entries.Any(e => e.State == DownloadEntryState.Removed)) Notice = "Удалённые треки больше не учитываются в загрузке.";

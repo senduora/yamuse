@@ -54,7 +54,8 @@ public partial class MainWindow
             await PlayArtistTopAsync(row);
             return;
         }
-        if (!_catalogShowing || ItemsControl.ContainerFromElement(CatalogList, button) is not ListBoxItem) return;
+        if (!_catalogShowing || ItemsControl.ContainerFromElement(CatalogList, button) is not ListBoxItem
+            || !await PrepareRowActivationAsync() || !_catalogShowing || !row.CanPlay) return;
         var rows = CatalogList.Items.OfType<CatalogItem>().Where(result => result.Kind == "track")
             .Select(result => result.Track).OfType<TrackRow>().ToArray();
         if (!rows.Any(track => ReferenceEquals(track, row))) return;

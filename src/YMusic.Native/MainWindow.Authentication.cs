@@ -76,9 +76,8 @@ public partial class MainWindow
         _pendingSessionChange = new(_accountGeneration, session, expected);
         if (TryFlushPendingSessionChange()) return true;
         if (_session is null) return false;
-        LoginDescription.Text = "Вход выполнен, но Windows пока не сохранила сессию. Yamuse повторит запись перед выходом или обновлением.";
-        LoginPanel.Visibility = Visibility.Visible;
-        LoginTitle.Text = "Сессия пока не сохранена";
+        SetLoginMessage("Сессия пока не сохранена",
+            "Вход выполнен, но Windows пока не сохранила сессию. Yamuse повторит запись перед выходом или обновлением.");
         CodePanel.Visibility = Visibility.Collapsed;
         return false;
     }
@@ -169,35 +168,40 @@ public partial class MainWindow
         return result;
     }
 
+    // The introduction to Favorites does not belong above a local queue.
+    // Keep an active device code and recovery notices intact across navigation.
+    private bool _showLoginHint = true;
+
+    private void UpdateLoginHintVisibility()
+    {
+        if (!_showLoginHint) return;
+        var local = IsOfflineSection(_section) || _section is "queue" or "queue-history" or "download-center";
+        LoginPanel.Visibility = _session is null && !_demo && !local ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SetLoginMessage(string title, string description, bool hint = false)
+    {
+        LoginTitle.Text = title;
+        LoginDescription.Text = description;
+        _showLoginHint = hint;
+        if (hint) UpdateLoginHintVisibility();
+        else LoginPanel.Visibility = Visibility.Visible;
+    }
+
     private void ShowLoginRetry(bool offerNewCode = false)
     {
         if (_session is not null || _closed) return;
         LogoutButton.Visibility = _unactivatedSession is null ? Visibility.Collapsed : Visibility.Visible;
         if (_unactivatedSession is not null)
-        {
-            LoginTitle.Text = "Завершите вход";
-            LoginDescription.Text = "Доступ уже подтверждён. Нажмите «Войти в Яндекс», чтобы снова загрузить профиль. Для нового входа сначала выйдите из аккаунта.";
-        }
+            SetLoginMessage("Завершите вход", "Доступ уже подтверждён. Нажмите «Войти в Яндекс», чтобы снова загрузить профиль. Для нового входа сначала выйдите из аккаунта.");
         else if (_pendingSessionChange is { Session: null })
-        {
-            LoginTitle.Text = "Сохранённый вход пока не удалён";
-            LoginDescription.Text = "Нажмите «Войти в Яндекс», чтобы повторить удаление.";
-        }
+            SetLoginMessage("Сохранённый вход пока не удалён", "Нажмите «Войти в Яндекс», чтобы повторить удаление.");
         else if (_savedSessionDamaged)
-        {
-            LoginTitle.Text = SavedSessionDamageTitle;
-            LoginDescription.Text = SavedSessionDamageRecovery;
-        }
+            SetLoginMessage(SavedSessionDamageTitle, SavedSessionDamageRecovery);
         else if (_savedSessionReadNeedsRetry)
-        {
-            LoginTitle.Text = "Проверьте сохранённый вход";
-            LoginDescription.Text = "Нажмите «Войти в Яндекс», чтобы снова проверить сохранённый вход.";
-        }
+            SetLoginMessage("Проверьте сохранённый вход", "Нажмите «Войти в Яндекс», чтобы снова проверить сохранённый вход.");
         else if (offerNewCode)
-        {
-            LoginTitle.Text = "Начните со входа в аккаунт";
-            LoginDescription.Text = "Нажмите «Войти в Яндекс», чтобы получить новый код.";
-        }
+            SetLoginMessage("Начните со входа в аккаунт", "Нажмите «Войти в Яндекс», чтобы получить новый код.", hint: true);
     }
 
     private void ResetAccountCancellation()
@@ -362,8 +366,8 @@ public partial class MainWindow
 
     private void ShowPlayerLoginRequired()
     {
-        LoginTitle.Text = "Нужно войти заново";
-        LoginDescription.Text = "Прежний доступ отозван. Новый вход запросит только каталог, чтение и изменение вашей музыкальной коллекции.";
+        SetLoginMessage("Нужно войти заново",
+            "Прежний доступ отозван. Новый вход запросит только каталог, чтение и изменение вашей музыкальной коллекции.");
         SetStatus("Разрешения сокращены до музыкальных. Нажмите «Войти в Яндекс».");
     }
 }

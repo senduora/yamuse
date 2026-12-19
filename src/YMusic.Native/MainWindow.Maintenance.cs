@@ -6,6 +6,29 @@ public partial class MainWindow
 {
     private bool _cacheMaintenance;
     private int _maintenanceGeneration;
+    // Verification can report thousands of files before the next frame.
+    // Keep only the most recent progress and never overwrite the final result.
+    private sealed class CleanupProgress : IProgress<OfflineCleanupProgress>, IDisposable
+    {
+        private OfflineCleanupProgress? _latest;
+        private readonly DownloadProgressDispatch _dispatch;
+
+        internal CleanupProgress(MainWindow window, int generation)
+        {
+            _dispatch = new(action => window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, action),
+                () =>
+                {
+                    if (generation == window._maintenanceGeneration && Interlocked.Exchange(ref _latest, null) is { } progress)
+                        window.ReportOfflineCleanup(progress);
+                });
+        }
+        public void Report(OfflineCleanupProgress value)
+        {
+            Interlocked.Exchange(ref _latest, value);
+            _dispatch.Request();
+        }
+        public void Dispose() => _dispatch.Dispose();
+    }
     private void ShowMaintenance(string text, double? percent)
     {
         MaintenancePanel.Visibility = Visibility.Visible;

@@ -39,16 +39,21 @@ public partial class MainWindow
         }
     }
 
-    private void GroupCatalogResults()
+    private void ApplyCatalogResults(IReadOnlyList<CatalogItem> rows, bool append)
     {
         var view = (ListCollectionView)CollectionViewSource.GetDefaultView(_catalogItems);
         using (view.DeferRefresh())
         {
-            view.GroupDescriptions.Clear();
-            if (_section == "search" && !_collectionsSearch && _searchType == "all")
+            // One view rebuild per page, including the source ranks for a new
+            // group. Inserting one row at a time repeatedly walks all groups.
+            if (append) _catalogItems.AppendRange(rows);
+            else _catalogItems.ReplaceAll(rows);
+            var grouped = _section == "search" && !_collectionsSearch && _searchType == "all";
+            if (grouped && view.GroupDescriptions.Count == 0)
                 view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(CatalogItem.Kind)));
+            else if (!grouped && view.GroupDescriptions.Count != 0) view.GroupDescriptions.Clear();
+            ApplyListSorting(false);
         }
-        ApplyListSorting(false);
         UpdateSearchCategories();
     }
 

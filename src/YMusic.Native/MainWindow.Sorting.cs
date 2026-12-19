@@ -37,6 +37,31 @@ public partial class MainWindow
         if (_restore && !_demo) { _listSortStore = new(_diagnosticsDirectory); _listSorts = _listSortStore.Load(); }
         _sortingReady = true; ApplyListSorting(false);
     }
+
+    // WPF resolves a bulk selection in display order. A playlist can have a
+    // different, deliberate selection order (including the primary row for Play).
+    // Reorder the view only when necessary, never the source or playback queue.
+    private void RestoreOrderedTrackSelection(TrackRow[] selected)
+    {
+        if (TracksList.SelectedItems.Count != 0) TracksList.UnselectAll();
+        if (selected.Length == 0) return;
+        if (selected.Length == 1) { TracksList.SelectedItem = selected[0]; return; }
+        var view = (ListCollectionView)_view;
+        var ranks = new Dictionary<TrackRow, int>(selected.Length, ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < selected.Length; i++) ranks.TryAdd(selected[i], i);
+        var inOrder = view.Cast<TrackRow>().Where(ranks.ContainsKey).SequenceEqual(selected);
+        var sort = view.CustomSort;
+        try
+        {
+            if (!inOrder)
+                view.CustomSort = Comparer<TrackRow>.Create((left, right) =>
+                    ranks.GetValueOrDefault(left, int.MaxValue).CompareTo(ranks.GetValueOrDefault(right, int.MaxValue)));
+            if (selected.Length == view.Count && ranks.Count == view.Count) TracksList.SelectAll();
+            else TracksList.ReplaceSelection(selected);
+        }
+        finally { if (!inOrder) view.CustomSort = sort; }
+    }
+
     private void ApplyListSorting(bool preserveSelection)
     {
         if (!_sortingReady) return;

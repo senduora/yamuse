@@ -49,7 +49,12 @@ public partial class MainWindow
         var accountGeneration = _accountGeneration;
         try
         {
-            var existing = _offline.Find(track);
+            if (!_offline.TryReadForDisplay(false, () => _offline.Find(track), out var existing))
+            {
+                existing = await Task.Run(() => _offline.Find(track), token);
+                token.ThrowIfCancellationRequested();
+                if (accountGeneration != _accountGeneration || !ReferenceEquals(session, _session)) return null;
+            }
             if (existing is null || !string.Equals(localPath, _offline.ResolvePath(existing.FileName), StringComparison.OrdinalIgnoreCase)
                 || AudioQualityPolicy.IsSufficient(existing.Codec, existing.QualityBitrate, quality)) return null;
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);

@@ -229,14 +229,15 @@ public partial class MainWindow : Window
     internal async Task StartLoginAsync()
     {
         if (SessionWriteAdmissionClosed || _demo || _session is not null || _authCts is not null) return;
+        // The sign-in panel lives in the collection grid under these overlays.
+        SetSettingsVisible(false);
+        SetLyricsVisible(false);
         if ((_unactivatedSession is not null || _savedSessionReadNeedsRetry) && await RestoreAsync()) return;
         var accountToken = _accountCts.Token;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         _authCts = cts;
         LoginButton.Content = "Отменить";
-        LoginPanel.Visibility = Visibility.Visible;
-        LoginTitle.Text = "Вход через Яндекс";
-        LoginDescription.Text = "Получаем код для подтверждения входа…";
+        SetLoginMessage("Вход через Яндекс", "Получаем код для подтверждения входа…");
         CodePanel.Visibility = Visibility.Collapsed;
         _diagnostics.Stage = "auth_pending";
         Busy(true);
@@ -415,9 +416,8 @@ public partial class MainWindow : Window
         AccountText.DataContext = null;
         LoginButton.Visibility = Visibility.Visible; LoginButton.Content = "Войти в Яндекс";
         LogoutButton.Visibility = Visibility.Collapsed; RefreshButton.Visibility = Visibility.Collapsed;
-        LoginPanel.Visibility = Visibility.Visible; CodePanel.Visibility = Visibility.Collapsed;
-        LoginTitle.Text = "Начните со входа в аккаунт";
-        LoginDescription.Text = "Подтвердите вход на странице Яндекса — избранное появится здесь автоматически.";
+        CodePanel.Visibility = Visibility.Collapsed;
+        SetLoginMessage("Начните со входа в аккаунт", "Подтвердите вход на странице Яндекса — избранное появится здесь автоматически.", hint: true);
         FilterBox.Clear(); FilterBox.IsEnabled = false;
         TrackTitle.Text = "Выберите трек"; TrackArtist.Text = "Двойной щелчок или кнопка «Слушать»"; QualityText.Text = "";
         Artwork.SetSourceUri(PlayerCover, null);
@@ -449,7 +449,7 @@ public partial class MainWindow : Window
     {
         if (_applyingPlaylistSelection) return;
         ObservePlaylistSelection(e);
-        UpdateControls();
+        SelectionControlsChanged();
     }
     private bool HasTrackListPlaybackView => ContentGrid.Visibility == Visibility.Visible
         && TracksList.Visibility == Visibility.Visible && !_catalogShowing && _section != "download-center";
@@ -462,6 +462,16 @@ public partial class MainWindow : Window
     {
         if (!HasTrackListPlaybackView || viewIndex < 0 || viewIndex >= TracksList.Items.Count
             || TracksList.Items[viewIndex] is not TrackRow row) return;
+        var saved = IsOfflineSection(_section) && row.IsOfflineLibraryRow && row.LocalPath is not null;
+        if (!await PrepareRowActivationAsync(saved, waitForMarks: !row.CanPlay)
+            || !HasTrackListPlaybackView || viewIndex >= TracksList.Items.Count
+            || TracksList.Items[viewIndex] is not TrackRow current) return;
+        if (!ReferenceEquals(row, current))
+        {
+            if (!saved || !current.IsOfflineLibraryRow || !SameSavedTrack(current, row)
+                || current.PreferredLocalVariant != row.PreferredLocalVariant) return;
+            row = current;
+        }
         var queueIndex = _section == "queue" ? VisibleQueueOccurrences().Where(item => item.ViewIndex == viewIndex)
             .Select(item => item.QueueIndex).FirstOrDefault(-1) : -1;
         if (CanNavigateToTrack(row, requireExactOfflineVariant: true))
@@ -476,14 +486,21 @@ public partial class MainWindow : Window
             admission => PlayTrackFromListAsync(row, viewIndex, queueIndex, admission));
     }
 
-    private Task PlaySelectedAsync()
+    private async Task PlaySelectedAsync()
     {
-        if (!HasTrackListPlaybackView) return Task.CompletedTask;
-        if (TracksList.SelectedIndex >= 0) return ActivateTrackRowAsync(TracksList.SelectedIndex);
+        if (!HasTrackListPlaybackView) return;
+        if (TracksList.SelectedIndex >= 0) { await ActivateTrackRowAsync(TracksList.SelectedIndex); return; }
+        if (!await PrepareRowActivationAsync() || !HasTrackListPlaybackView || TracksList.SelectedIndex >= 0) return;
+        await PlayFirstVisibleTrackAsync();
+    }
+
+    private Task PlayFirstVisibleTrackAsync()
+    {
         if (_section == "queue") return PlayFirstVisibleQueueOccurrenceAsync();
-        var selected = _view.Cast<TrackRow>().FirstOrDefault(row => CanNavigateToTrack(row));
-        if (selected is null) return Task.CompletedTask;
-        return PlayTrackFromListAsync(selected, -1, -1);
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
+        foreach (TrackRow row in _view)
+            if (CanNavigateToCandidate(row, false, ref lookup)) return PlayTrackFromListAsync(row, -1, -1);
+        return Task.CompletedTask;
     }
 
     private async Task PlayTrackFromListAsync(TrackRow selected, int viewIndex, int queueIndex, NativePlayer.LocalPlaybackAdmission? localAdmission = null)
@@ -634,6 +651,9 @@ public partial class MainWindow : Window
             }
             if (localSource is not null)
             {
+                if (!OwnsOpenedTrack()) return;
+                if (localAdmission is null && localSource.Bytes is not null)
+                    await PreparePlaybackIndex().WaitAsync(cts.Token);
                 if (!OwnsOpenedTrack()) return;
                 if (BlocksOfflineOpen(track.Id) && localSource.Bytes is not null) return;
                 localSource = localAdmission?.Source ?? RefreshLocalPlaybackSource(track, requireExactOfflineVariant)
@@ -813,6 +833,8 @@ public partial class MainWindow : Window
         }
         if (!_player.HasSource || restartCanceledOpen)
         {
+            if ((!_demo && _queue.Count > 0 || _current is not null)
+                && (!await PrepareRowActivationAsync() || IsAudioOutputUnavailable || AudioOutputChangePending)) return;
             if (!_demo && _queue.Count > 0) await PlayExistingQueueAsync();
             else if (_current is not null) await PlayTrackAsync(_current);
             else await PlaySelectedAsync();
@@ -838,6 +860,7 @@ public partial class MainWindow : Window
     private async Task AdvanceManualAsync(int direction)
     {
         if (_closed) return;
+        var rowRequest = _rowActivationVersion;
         var revision = _manualQueueAdmissionRevision;
         var queue = _playbackQueue.ReplacementVersion;
         var preceding = _manualQueueAdmissionTail;
@@ -848,12 +871,17 @@ public partial class MainWindow : Window
             // Queue order depends on the previous command's committed occurrence.
             // Opening the decoder and optional service probes do not hold this turn.
             await preceding.WaitAsync(_lifetime.Token);
-            if (_closed || revision != _manualQueueAdmissionRevision || queue != _playbackQueue.ReplacementVersion) return;
+            if (!Current()) return;
+            if (_queue.Count > 0) await PreparePlaybackIndex().WaitAsync(_lifetime.Token);
+            if (!Current()) return;
             await AdvanceWithAdmissionAsync(direction, false, earlyFade: null, admitted: admitted);
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         finally { admitted.TrySetResult(); }
         if (_manualQueueAdmissionTail.IsCompleted) await ResumeDeferredQueueTrackEndAsync();
+
+        bool Current() => !_closed && revision == _manualQueueAdmissionRevision
+            && queue == _playbackQueue.ReplacementVersion && rowRequest == _rowActivationVersion;
     }
 
     private Task AdvanceCoreAsync(int direction, bool automatic, PreparedPlayback? earlyFade = null)
@@ -863,6 +891,24 @@ public partial class MainWindow : Window
         TaskCompletionSource? admitted, HashSet<long>? excluded = null)
     {
         if (_closed || _queue.Count == 0 || _advancingPlayback && automatic) return;
+        if (automatic && earlyFade is null && !_player.IsPlaying
+            && PreparePlaybackIndex() is { IsCompletedSuccessfully: false } pending && RememberDeferredQueueTrackEnd())
+        {
+            // Keep Pause, Seek and queue edits in charge while the index is busy.
+            // Commands waiting on the same read get the first dispatcher turn.
+            var end = _deferredQueueTrackEnd!;
+            if (excluded is not null) end.Excluded.UnionWith(excluded);
+            var token = _accountCts.Token;
+            try { await pending.WaitAsync(token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            if (_closed) return;
+            await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
+            if (!ReferenceEquals(end, _deferredQueueTrackEnd) || !OwnsDeferredQueueTrackEnd()
+                || !_manualQueueAdmissionTail.IsCompleted || _advancingPlayback) return;
+            _deferredQueueTrackEnd = null;
+            if (HandlePlaybackOptionsTrackEnded()) return;
+            excluded = end.Excluded;
+        }
         var knownNext = direction > 0 ? PeekPlayableNext(automatic, excluded) : null;
         var target = direction < 0 ? PeekPlayablePrevious() : knownNext;
         if (!automatic && direction > 0 && _automaticWaveCts is not null)
@@ -996,12 +1042,19 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateControls()
+    // Changing the highlighted rows has no effect on the audio source or
+    // preparation of the next decoder. In particular it must not read the
+    // offline index on every keyboard repeat while music is playing.
+    private void SelectionControlsChanged()
     {
         if (PlaySelectionButton is null || _updatingTrackRows) return;
-        PlaybackOptionsPlaybackChanged();
-        UpdateQueueEditingControls();
-        UpdateQueuePlayingIndex();
+        var wasEnabled = PlayPauseButton.IsEnabled;
+        UpdateSelectionControls();
+        if (PlayPauseButton.IsEnabled != wasEnabled) UpdateShellState();
+    }
+
+    private void UpdateSelectionControls()
+    {
         PlaySelectionButton.IsEnabled = _catalogShowing
             ? ContentGrid.Visibility == Visibility.Visible && CatalogList.Visibility == Visibility.Visible && CatalogList.SelectedItem is CatalogItem
             : HasTrackListPlaybackView && (TracksList.SelectedItem is TrackRow selected ? selected.CanPlay
@@ -1010,6 +1063,15 @@ public partial class MainWindow : Window
         PlayPauseButton.IsEnabled = PlaybackTransportActive || CanRestartCanceledColdOpen || !_loadingStream
             && (_player.HasSource || _queue.Any(row => row.CanPlayInQueue)
                 || _queue.Count == 0 && (_current is not null || HasTrackListPlaybackView && PlaySelectionButton.IsEnabled));
+    }
+
+    private void UpdateControls()
+    {
+        if (PlaySelectionButton is null || _updatingTrackRows) return;
+        PlaybackOptionsPlaybackChanged();
+        UpdateQueueEditingControls();
+        UpdateQueuePlayingIndex();
+        UpdateSelectionControls();
         PlayPauseButton.Content = PlaybackTransportActive ? "\uE769" : "\uE768";
         var playbackAction = PlaybackTransportActive ? "Пауза" : "Воспроизвести";
         AutomationProperties.SetName(PlayPauseButton, playbackAction);
@@ -1091,29 +1153,43 @@ public partial class MainWindow : Window
         else { _volumeSaveTimer.Stop(); SavePreferences(); }
         UpdateShellState();
     }
+    private void SetTrackFilter(string text)
+    {
+        FilterBox.Text = text;
+        _filterTimer.Stop();
+        _query = text.Trim();
+    }
     private void Filter_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (FilterHint is null) return;
         FilterHint.Visibility = FilterBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        _filterTimer.Stop(); _filterTimer.Start();
+        _filterTimer.Stop();
+        if (FilterBox.Text.Trim() != _query) _filterTimer.Start();
     }
     private void UpdateCount()
     {
-        var visible = _query.Length == 0 ? _tracks.Count : _view.Cast<object>().Count();
+        var visible = _query.Length == 0 ? _tracks.Count : ((ListCollectionView)_view).Count;
         // Only a cold load appends rows from the incoming collection. During
         // revalidation the visible rows still belong to the previous snapshot.
         var loadingFavorites = _section == "favorites" && _libraryCts is not null
             && !_favoritesCacheComplete && !_favoritesRefreshFailed;
         var total = loadingFavorites ? Math.Max(_tracks.Count, _diagnostics.TotalTracks) : _tracks.Count;
-        CountText.Text = _session is not null || _demo || _section == "offline" ? (_query.Length > 0 ? $"Найдено {visible:N0} · загружено {_tracks.Count:N0} из {total:N0}" : $"{_tracks.Count:N0} из {total:N0} треков") : "Любимые треки из вашего аккаунта";
+        CountText.Text = _section == "favorites" && _session is null && !_demo ? "Любимые треки из вашего аккаунта"
+            : _query.Length > 0 ? $"Найдено {visible:N0} · загружено {_tracks.Count:N0} из {total:N0}" : $"{_tracks.Count:N0} из {total:N0} треков";
         EmptyState.Visibility = visible > 0 || _section == "download-center" ? Visibility.Collapsed : Visibility.Visible;
-        EmptyTitle.Text = _query.Length > 0 ? "Ничего не найдено" : _section == "offline" ? "Пока ничего не скачано" : _section == "wave" ? "Запускаем Мою волну" : _session is not null ? "В избранном пока нет треков" : "Здесь появится избранное";
-        EmptyDescription.Text = _query.Length > 0 ? "Попробуйте другое название или исполнителя" : _section == "offline" ? "Выберите трек и нажмите «Скачать»" : _session is not null ? "Если коллекция ещё загружается, подождите немного" : "Войдите в Яндекс, чтобы загрузить любимые треки";
-        if (_section == "favorites" && _query.Length == 0 && visible == 0 && _favoritesRefreshFailed)
+        (EmptyTitle.Text, EmptyDescription.Text) = _section switch
         {
-            EmptyTitle.Text = "Не удалось загрузить избранное";
-            EmptyDescription.Text = "Нажмите «Обновить раздел», чтобы повторить попытку.";
-        }
+            _ when _query.Length > 0 => ("Ничего не найдено", "Попробуйте другое название или исполнителя"),
+            "queue" => ("Очередь пуста", "Добавьте треки в очередь или запустите воспроизведение."),
+            "queue-history" => ("История очереди пуста", "Здесь появятся предыдущие треки текущей очереди."),
+            "offline" => ("Пока ничего не скачано", "Выберите трек и нажмите «Скачать»"),
+            "offline-playlist-detail" or "playlist-detail" => ("В плейлисте пока нет треков", "Обновите список, чтобы проверить изменения."),
+            "wave" => ("Запускаем Мою волну", "Подбираем музыку…"),
+            "favorites" when _favoritesRefreshFailed && visible == 0 => ("Не удалось загрузить избранное", "Нажмите «Обновить раздел», чтобы повторить попытку."),
+            "favorites" when _session is null => ("Здесь появится избранное", "Войдите в Яндекс, чтобы загрузить любимые треки"),
+            "favorites" => ("В избранном пока нет треков", "Если коллекция ещё загружается, подождите немного"),
+            _ => ("В списке пока нет треков", "Дождитесь загрузки или обновите раздел.")
+        };
         UpdateCatalogCount();
         // A selection or transport change does not change thousands of offline files.
         // Refresh this status when the list changes; downloads/removals also refresh it explicitly.

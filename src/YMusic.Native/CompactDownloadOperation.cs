@@ -47,6 +47,7 @@ internal sealed class CompactDownloadOperation : IDisposable
     }
     private void EntryChanged(object? sender, PropertyChangedEventArgs args)
     {
+        if (args.PropertyName is not (null or nameof(DownloadEntry.Percent))) return;
         if (_disposed || sender is not DownloadEntry entry || !_entries.TryGetValue(entry, out var previous)) return;
         if (entry.SkipFavoritesDownload || entry.State == DownloadEntryState.Removed) { Exclude(entry); return; }
         var current = Contribution.Read(entry);

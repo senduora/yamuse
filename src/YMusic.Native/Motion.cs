@@ -79,6 +79,13 @@ public static class Motion
         entrance.Start();
     }
 
+    // A new template part can already be visible during its first measure.
+    // There is no previous frame to animate from. In particular a hover layer
+    // must start transparent, not fade from the default opacity of one.
+    private static bool CanTransition(DependencyObject target) =>
+        (target is not UIElement element || element.IsVisible && element.RenderSize is { Width: > 0, Height: > 0 })
+        && CanAnimate;
+
     private static void AnimateNumber(DependencyObject target, DependencyProperty property, double value)
     {
         var from = (double)target.GetValue(property);
@@ -86,9 +93,11 @@ public static class Motion
         // required here: SetCurrentValue can be discarded when an animation stops.
         target.SetValue(property, value);
         var animated = (IAnimatable)target;
-        animated.BeginAnimation(property, CanAnimate && (target is not UIElement element || element.IsVisible) && from != value
-            ? new DoubleAnimation(from, value, InteractionDuration) { EasingFunction = EaseOut, FillBehavior = FillBehavior.Stop }
-            : null, HandoffBehavior.SnapshotAndReplace);
+        if (from != value && CanTransition(target))
+            animated.BeginAnimation(property,
+                new DoubleAnimation(from, value, InteractionDuration) { EasingFunction = EaseOut, FillBehavior = FillBehavior.Stop },
+                HandoffBehavior.SnapshotAndReplace);
+        else if (animated.HasAnimatedProperties) animated.BeginAnimation(property, null);
     }
 
     private static void AnimateBrush(DependencyObject target, DependencyProperty property, Brush? value)
@@ -101,7 +110,7 @@ public static class Motion
             return;
         }
         var previous = target.GetValue(property) as SolidColorBrush;
-        if (!CanAnimate || previous is null || value is not SolidColorBrush next || previous.Color == next.Color)
+        if (previous is null || value is not SolidColorBrush next || previous.Color == next.Color || !CanTransition(target))
         {
             target.SetCurrentValue(property, value);
             return;

@@ -91,6 +91,7 @@ public partial class MainWindow
             catch (OperationCanceledException) when (cts.IsCancellationRequested) { return true; }
             catch (Exception ex) { requestError = ex; }
 
+            if (requestError is null && MayContinue()) await PreparePlaybackIndex().WaitAsync(cts.Token);
             if (!await OldQueueIsExhaustedAsync()) return true;
             if (requestError is not null)
             {

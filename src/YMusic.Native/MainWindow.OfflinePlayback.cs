@@ -69,6 +69,40 @@ public partial class MainWindow
             await AdvanceWithAdmissionAsync(1, true, earlyFade: null, admitted: null, excluded: end.Excluded);
     }
 
+    private Task? _playbackIndexPreparation;
+    private long _rowActivationVersion;
+
+    private Task PreparePlaybackIndex()
+    {
+        // Several keys/clicks during the same publication share the wait.
+        if (_playbackIndexPreparation is { IsCompleted: false } pending) return pending;
+        return _playbackIndexPreparation = _offline.PreparePlaybackIndexAsync();
+    }
+
+    private async Task<bool> PrepareRowActivationAsync(bool recheckSavedRow = false, bool waitForMarks = false)
+    {
+        if (_closed || _accountCts.IsCancellationRequested) return false;
+        var request = ++_rowActivationVersion;
+        var ready = PreparePlaybackIndex();
+        if (waitForMarks && _offlineMarksCts is not null && _offlineMarksTask is { IsCompleted: false } marks)
+            ready = ready.IsCompletedSuccessfully ? marks : Task.WhenAll(ready, marks);
+        if (ready.IsCompletedSuccessfully) return true;
+        var input = CaptureQueueInputStamp();
+        var playback = _playbackGeneration;
+        var navigation = _manualQueueAdmissionRevision;
+        var previousCommand = _manualQueueAdmissionTail;
+        var token = _accountCts.Token;
+        try { await ready.WaitAsync(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
+        var current = CaptureQueueInputStamp();
+        // A passive refresh can replace offline row objects in the same view.
+        // The caller rechecks the exact file and edition at the pressed index.
+        if (recheckSavedRow) input = input with { Presentation = current.Presentation };
+        return !_closed && !token.IsCancellationRequested && request == _rowActivationVersion
+            && ReferenceEquals(previousCommand, _manualQueueAdmissionTail)
+            && input == current && playback == _playbackGeneration && navigation == _manualQueueAdmissionRevision;
+    }
+
     private LocalAudioSource? RefreshLocalPlaybackSource(TrackRow track, bool requireExactOfflineVariant = false)
     {
         var lookup = new OfflineLibrary.PlaybackLookup(_offline);
@@ -78,7 +112,14 @@ public partial class MainWindow
     private LocalAudioSource? RefreshPlaybackCandidate(TrackRow track, bool requireExactOfflineVariant,
         ref OfflineLibrary.PlaybackLookup lookup)
     {
-        var checks = CurrentOfflineDownloadChecks;
+        var (source, mark) = ReadPlaybackCandidate(track, requireExactOfflineVariant, CurrentOfflineDownloadChecks, ref lookup);
+        ApplyOfflineMarks([mark]);
+        return source;
+    }
+
+    private static (LocalAudioSource? Source, OfflineMark Mark) ReadPlaybackCandidate(TrackRow track,
+        bool requireExactOfflineVariant, OfflineLibrary.OfflineCopyChecks? checks, ref OfflineLibrary.PlaybackLookup lookup)
+    {
         var exact = requireExactOfflineVariant && track.IsOfflineLibraryRow;
         var source = lookup.Resolve(track, requireExactOfflineVariant);
         // The badge belongs to the row's exact version, even when resuming an
@@ -89,8 +130,7 @@ public partial class MainWindow
         var indexed = exactSource is { Bytes: not null } ? exactSource : null;
         var queueVariant = (track.IsOfflineLibraryRow || !track.Available) && indexed is null
             && (exact ? lookup.Resolve(track) : source) is { Bytes: not null };
-        ApplyOfflineMarks([new(track, indexed?.Path, indexed?.Quality, queueVariant)]);
-        return source;
+        return (source, new(track, indexed?.Path, indexed?.Quality, queueVariant));
     }
 
     private bool CanNavigateToTrack(TrackRow track, bool requireExactOfflineVariant = false)
@@ -141,6 +181,8 @@ public partial class MainWindow
         {
             using var admission = await _player.VerifyLocalAdvanceAsync(source, request.Token);
             if (ExactOfflineRetryBeforeCommitForChecks is { } before) await before(request.Token);
+            if (!OwnsRequest()) return;
+            await PreparePlaybackIndex().WaitAsync(request.Token);
             if (!OwnsRequest() || BlocksOfflineOpen(track.Id)
                 || _offline.ResolvePlaybackSource(track, requireExactOfflineVariant: true) is not { } current
                 || !OfflineLibrary.SameOfflineCopy(source, current)) return;
@@ -450,6 +492,7 @@ public partial class MainWindow
             {
                 RememberOpenFailure(source, error);
                 if (requireExactOfflineVariant || token.IsCancellationRequested) throw;
+                await PreparePlaybackIndex().WaitAsync(token);
                 foreach (var alternate in _offline.ResolveAlternatePlaybackSources(track, source))
                 {
                     token.ThrowIfCancellationRequested();

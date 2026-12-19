@@ -74,6 +74,7 @@ public static class Artwork
     private static void Stop(Image image, ImageState state)
     {
         state.Generation++;
+        state.Source = null;
         state.Cancellation?.Cancel();
         state.Cancellation = null;
         image.SetValue(LoadStatusPropertyKey, string.IsNullOrWhiteSpace(GetSourceUri(image)) ? ArtworkLoadStatus.None : ArtworkLoadStatus.Loading);
@@ -81,11 +82,21 @@ public static class Artwork
     }
     private static void Start(Image image, ImageState state)
     {
+        var source = GetSourceUri(image);
+        var size = GetPixelSize(image);
+        var visible = image.IsLoaded && image.IsVisible && !string.IsNullOrWhiteSpace(source);
+        // Loaded and IsVisibleChanged can both fire for the same recycled
+        // container. Keep the current waiter (or bitmap) across that pair.
+        if (visible && state.Source == source && state.Size == size
+            && (GetLoadStatus(image) == ArtworkLoadStatus.Loading && state.Cancellation is not null
+                || GetLoadStatus(image) == ArtworkLoadStatus.Ready && image.Source is not null)) return;
         Stop(image, state);
-        if (!image.IsLoaded || !image.IsVisible || string.IsNullOrWhiteSpace(GetSourceUri(image))) return;
+        if (!visible) return;
         var cancellation = new CancellationTokenSource();
+        state.Source = source;
+        state.Size = size;
         state.Cancellation = cancellation;
-        _ = ApplyAsync(image, state, state.Generation, cancellation, GetSourceUri(image), GetPixelSize(image));
+        _ = ApplyAsync(image, state, state.Generation, cancellation, source, size);
     }
     private static async Task ApplyAsync(Image image, ImageState state, long generation,
         CancellationTokenSource cancellation, string? source, int size)
@@ -129,6 +140,8 @@ public static class Artwork
     private sealed class ImageState
     {
         public long Generation;
+        public string? Source;
+        public int Size;
         public CancellationTokenSource? Cancellation;
     }
 }

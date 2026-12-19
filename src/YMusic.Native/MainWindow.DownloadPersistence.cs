@@ -147,7 +147,7 @@ public partial class MainWindow
                 return;
             }
             hasValidCheckpoint = true;
-            await _offline.RecoverPendingAsync(recoveryToken);
+            await _offline.RecoverPendingAsync(recoveryToken, backgroundProbe: true);
             if (!IsCurrentAdmission() || _downloadPersistenceInvalidated) return;
             var restored = await (DownloadQueueRestorePrepareAsync?.Invoke(snapshot)
                 ?? Task.Run(() => DownloadQueueStore.PrepareRestoreAsync(snapshot, _offline, recoveryToken), recoveryToken));

@@ -168,6 +168,9 @@ internal static partial class Program
                     && sortControls.IsVisible && ReferenceEquals(sortControls.Parent, Control<WrapPanel>(window, "CollectionToolbar"))
                     && Control<WrapPanel>(window, "CollectionSummary").Visibility == Visibility.Collapsed,
                     "detail header hid track viewport, actions or sort controls, or duplicated the summary");
+                var sort = Control<ComboBox>(window, "ListSortCombo");
+                Assert(sort.ActualWidth >= 180 && Sl040Collapsed(sort) == "Исходный порядок",
+                    $"clipped sort label in {kind} at {width}");
                 var title = text.Single(block => block.Name == "CollectionHeroTitle");
                 var facts = text.Single(block => block.Name == "CollectionHeroFacts");
                 var titleBounds = title.TransformToAncestor(surface).TransformBounds(new Rect(title.RenderSize));

@@ -191,14 +191,19 @@ public partial class MainWindow
 
     private void ApplyOfflineMarks(IEnumerable<OfflineMark> marks)
     {
+        var availabilityChanged = false;
         foreach (var mark in marks)
         {
             var wasDownloaded = mark.Track.IsDownloaded;
             mark.Track.HasOfflineQueueVariant = mark.HasQueueVariant;
             mark.Track.DownloadedPath = mark.Path;
             mark.Track.DownloadedQuality = mark.Quality;
-            if (wasDownloaded != mark.Track.IsDownloaded) QueueDownloadedSortRefresh();
+            availabilityChanged |= wasDownloaded != mark.Track.IsDownloaded;
         }
+        if (!availabilityChanged) return;
+        QueueDownloadedSortRefresh();
+        if (_section == "artist-detail" && _artistDetails is { } artist)
+            ArtistPlayButton.IsEnabled = artist.TopTracks.Any(row => row.CanPlay);
     }
 
     private void QueueOfflineMarks(TrackRow[] tracks)

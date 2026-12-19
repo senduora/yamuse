@@ -259,7 +259,8 @@ internal static partial class Program
         private int _active, _peak;
         internal int Active => Volatile.Read(ref _active);
         internal int Peak => Volatile.Read(ref _peak);
-        internal DownloadCenterFixture(string name, int concurrency, byte[]? flacInMp4 = null)
+        internal DownloadCenterFixture(string name, int concurrency, byte[]? flacInMp4 = null,
+            Action? beforeRecoveryProbeForChecks = null)
         {
             DirectoryPath = Path.Combine(_directory, "download-center-" + name); Directory.CreateDirectory(DirectoryPath);
             BufferPath = Path.Combine(DirectoryPath, "buffer");
@@ -284,7 +285,8 @@ internal static partial class Program
                 if (id != "3") content.Headers.ContentLength = body.Length;
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
             });
-            Library = new OfflineLibrary(Path.Combine(DirectoryPath, "Music"), new AudioBuffer(BufferPath, media));
+            Library = new OfflineLibrary(Path.Combine(DirectoryPath, "Music"), new AudioBuffer(BufferPath, media),
+                beforeRecoveryProbeForChecks: beforeRecoveryProbeForChecks);
             var player = new NativePlayer(new AudioBuffer(Path.Combine(DirectoryPath, "player-buffer"), new FakeHandler((_, _) => throw new InvalidOperationException("download center must not start playback"))));
             Window = new MainWindow(api: new MusicApi(api), store: new SessionStore(Path.Combine(DirectoryPath, "session")), restore: false, diagnosticsDirectory: DirectoryPath, offline: Library, player: player)
             { ShowActivated = false, ShowInTaskbar = false, Left = -16000, Top = 0, WindowStartupLocation = WindowStartupLocation.Manual };

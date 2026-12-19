@@ -31,19 +31,41 @@ public partial class MainWindow
             if (list.ActualWidth <= 0 || list.ActualHeight <= 0) return;
             var viewer = FindViewer(list);
             if (viewer is not null) SmoothScroll.CancelAnimation(viewer);
-            // ScrollIntoView(item) finds the first equal item. The items-host
-            // index preserves a repeated reference and realizes only its area.
-            if (CurrentTrackItemsHost(list) is { } host) host.BringIndexIntoViewPublic(index);
-            list.UpdateLayout();
+            var viewport = VirtualizingPanel.GetScrollUnit(list) == ScrollUnit.Pixel
+                ? viewer?.Template?.FindName("PART_ScrollContentPresenter", viewer) as ScrollContentPresenter : null;
+            // The main list has fixed-height rows. Jump directly to the target
+            // viewport instead of realizing two sets of covers at the edge and
+            // then the center. WPF's extent includes actual DPI rounding.
+            if (ReferenceEquals(list, TracksList) && viewer is { ScrollableHeight: > 0 } && viewport is { ActualHeight: > 0 }
+                && list.ItemContainerGenerator.ContainerFromIndex(index) is null)
+            {
+                var pitch = viewer.ExtentHeight / list.Items.Count;
+                viewer.ScrollToVerticalOffset((index + 0.5) * pitch - viewport.ActualHeight / 2);
+                list.UpdateLayout();
+            }
+            // Always resolve by index. The extent may still be settling, and
+            // ScrollIntoView(item) would find the first repeated occurrence.
+            if (list.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement
+                && CurrentTrackItemsHost(list) is { } host)
+            {
+                host.BringIndexIntoViewPublic(index);
+                list.UpdateLayout();
+            }
             if (list.ItemContainerGenerator.ContainerFromIndex(index) is not FrameworkElement row) return;
-            row.BringIntoView();
-            list.UpdateLayout();
-            if (VirtualizingPanel.GetScrollUnit(list) == ScrollUnit.Pixel
-                && viewer?.Template?.FindName("PART_ScrollContentPresenter", viewer) is ScrollContentPresenter viewport
-                && row.IsDescendantOf(viewport))
+            if (viewer is not null && viewport is not null && row.IsDescendantOf(viewport))
             {
                 var bounds = row.TransformToAncestor(viewport).TransformBounds(new Rect(row.RenderSize));
-                viewer.ScrollToVerticalOffset(viewer.VerticalOffset + bounds.Top - (viewport.ActualHeight - bounds.Height) / 2);
+                var offset = Math.Clamp(viewer.VerticalOffset + bounds.Top - (viewport.ActualHeight - bounds.Height) / 2,
+                    0, viewer.ScrollableHeight);
+                if (Math.Abs(offset - viewer.VerticalOffset) > 0.5)
+                {
+                    viewer.ScrollToVerticalOffset(offset);
+                    list.UpdateLayout();
+                }
+            }
+            else
+            {
+                row.BringIntoView();
                 list.UpdateLayout();
             }
             if (final && request == _currentTrackRevealRequest)

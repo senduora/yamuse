@@ -12,6 +12,34 @@ public partial class MainWindow
     public int? QueuePlayingIndex => (int?)GetValue(QueuePlayingIndexProperty);
     private (IReadOnlyList<TrackRow> Rows, long[] Tokens, long Replacement, long? Cursor)? _shownQueue;
 
+    // Queue positions belong to occurrences, not to shared album/playlist rows.
+    // In the original order the recycled container's index is already correct.
+    public static readonly DependencyProperty QueueViewIndicesProperty = DependencyProperty.Register(
+        nameof(QueueViewIndices), typeof(int[]), typeof(MainWindow), new PropertyMetadata(null));
+    public int[]? QueueViewIndices => (int[]?)GetValue(QueueViewIndicesProperty);
+    private long _queueIndexGeneration = -1;
+
+    private void UpdateQueueViewIndices()
+    {
+        if (_section != "queue" || _shownQueue is not { } shown)
+        {
+            _queueIndexGeneration = -1;
+            if (QueueViewIndices is not null) ClearValue(QueueViewIndicesProperty);
+            return;
+        }
+        if (_queueIndexGeneration == _queuePresentationGeneration) return;
+        _queueIndexGeneration = _queuePresentationGeneration;
+        if (TracksList.Items.Count == shown.Rows.Count && CurrentListSort.Field == ListSortField.Original)
+        {
+            if (QueueViewIndices is not null) ClearValue(QueueViewIndicesProperty);
+            return;
+        }
+        var indices = new int[TracksList.Items.Count];
+        Array.Fill(indices, -1);
+        foreach (var item in VisibleQueueOccurrences(shown.Rows)) indices[item.ViewIndex] = item.QueueIndex;
+        SetValue(QueueViewIndicesProperty, indices);
+    }
+
     private void Queue_Click(object sender, RoutedEventArgs e) => ShowQueue();
     private void ShowQueue() => ShowQueueCore(revealCurrent: true);
     private void ShowQueueCore(bool revealCurrent)
@@ -34,6 +62,7 @@ public partial class MainWindow
     private void ShowQueueRows()
     {
         QueueActions.Visibility = Visibility.Visible;
+        _queueIndexGeneration = -1;
         _shownQueue = (_queue, Enumerable.Range(0, _queue.Count).Select(_playbackQueue.OccurrenceTokenAt).ToArray(),
             _playbackQueue.ReplacementVersion, _playbackQueue.CurrentOccurrenceToken);
         ShowRows(OrderedQueueRows(CurrentListSort));
@@ -101,8 +130,9 @@ public partial class MainWindow
     }
     private Task PlayFirstVisibleQueueOccurrenceAsync()
     {
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
         foreach (var occurrence in VisibleQueueOccurrences())
-            if (CanNavigateToTrack(occurrence.Row)) return PlayTrackFromListAsync(occurrence.Row, -1, occurrence.QueueIndex);
+            if (CanNavigateToCandidate(occurrence.Row, false, ref lookup)) return PlayTrackFromListAsync(occurrence.Row, -1, occurrence.QueueIndex);
         return Task.CompletedTask;
     }
 
@@ -153,6 +183,13 @@ public partial class MainWindow
                 // Canceling the old open can refresh transport before this request owns it.
                 _queueRemovalContinuation = CaptureQueuePlayback(cts);
                 UpdateControls();
+            }
+            // The current occurrence stays in place while storage is busy.
+            // An Ended event during this wait belongs to this replacement.
+            if (PreparePlaybackIndex() is { IsCompletedSuccessfully: false } pending)
+            {
+                _manualQueueAdvanceCts = cts;
+                await pending.WaitAsync(cts.Token);
             }
             long? replacement = null;
             var streamOnly = false;
@@ -316,8 +353,9 @@ public partial class MainWindow
         if (PeekPlayableNext(naturalEnd: false) is { } candidate)
             return CanSelectWhileRemovingAudio(candidate) && _playbackQueue.Next() is { } next ? PlayTrackAsync(next) : Task.CompletedTask;
         var items = _queue;
+        var lookup = new OfflineLibrary.PlaybackLookup(_offline);
         for (var index = 0; index < items.Count; index++)
-            if (CanNavigateToTrack(items[index]))
+            if (CanNavigateToCandidate(items[index], false, ref lookup))
                 return CanSelectWhileRemovingAudio(items[index]) && _playbackQueue.SelectAt(index) ? PlayTrackAsync(items[index]) : Task.CompletedTask;
         return Task.CompletedTask;
     }
@@ -402,6 +440,7 @@ public partial class MainWindow
 
     private void UpdateQueuePlayingIndex()
     {
+        UpdateQueueViewIndices();
         int? index = null;
         if (_section == "queue")
             index = _current is { IsPlaying: true } && _player.HasSource && ReferenceEquals(_current, _playbackQueue.Current)
@@ -425,6 +464,9 @@ public partial class MainWindow
     {
         if (queueIndex >= 0 && queueIndex < _queue.Count)
         {
+            if (_queueIndexGeneration == _queuePresentationGeneration && _shownQueue is { } shown
+                && ReferenceEquals(shown.Rows, _queue))
+                return QueueViewIndices is { } indices ? Array.IndexOf(indices, queueIndex) : queueIndex;
             var target = _queue[queueIndex];
             var ordinal = _queue.Take(queueIndex + 1).Count(row => ReferenceEquals(row, target));
             var visible = 0;
@@ -436,6 +478,23 @@ public partial class MainWindow
         }
         return -1;
     }
+}
+
+public sealed class QueueTrackNumber : IMultiValueConverter
+{
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values[0] is not int index || index < 0) return "";
+        if (values[1] is int[] indices)
+        {
+            if (index >= indices.Length || indices[index] < 0) return "";
+            index = indices[index];
+        }
+        return (index + 1).ToString(culture);
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
 }
 
 public sealed class TrackRowPlaybackHighlight : IMultiValueConverter

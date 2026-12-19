@@ -36,10 +36,11 @@ public partial class MainWindow
         ContentGrid.Visibility = browseVisible && _section is not ("wave" or "home" or "artist-detail") ? Visibility.Visible : Visibility.Collapsed;
         var downloads = _section == "download-center";
         DownloadCenterPanel.Visibility = browseVisible && downloads ? Visibility.Visible : Visibility.Collapsed;
+        UpdateLoginHintVisibility();
         if (downloads)
         {
             TracksList.Visibility = CatalogList.Visibility = EmptyState.Visibility = Visibility.Collapsed;
-            CatalogSearchPanel.Visibility = LoginPanel.Visibility = CodePanel.Visibility = Visibility.Collapsed;
+            CatalogSearchPanel.Visibility = Visibility.Collapsed;
         }
         else
         {

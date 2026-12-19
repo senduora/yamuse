@@ -27,6 +27,7 @@ internal static partial class Program
     private static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "--security-offline-child") return SecurityOffline0317Child(args[1..]);
+        if (args.Length > 0 && args[0] == "--activation-child") return ActivationChild(args[1..]);
         var selectors = args.Where(a => a.Equals("--only", StringComparison.OrdinalIgnoreCase)
             || a.StartsWith("--only=", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (selectors.Length != 0)
@@ -125,6 +126,7 @@ internal static partial class Program
         await CheckFavoritesCacheStore();
         await CheckFavoritesCache();
         await CheckPerformanceRegressions();
+        await CheckInstanceActivation();
         await CheckQueueEditing();
         await CheckPlaybackOptions();
         await CheckDownloadRestore();
@@ -544,6 +546,7 @@ internal static partial class Program
         await CheckUiPolish015();
         await CheckCleanupPerformance015();
         await CheckLargeCollection015();
+        await CheckFrontendLoad();
         await CheckTransferMaintenance015();
         await CheckTrackWave015();
         await CheckInfiniteMix060();

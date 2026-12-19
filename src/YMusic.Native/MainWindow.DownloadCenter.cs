@@ -103,6 +103,9 @@ public partial class MainWindow
         list.ContextMenu.Closed += (_, _) => { _downloadUnlikeMenuEntries = null; RefreshDownloadUnlikeAction(); };
         AutomationProperties.SetName(list, "Треки в очереди загрузки");
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Auto);
+        ScrollViewer.SetCanContentScroll(list, true);
+        VirtualizingPanel.SetScrollUnit(list, ScrollUnit.Pixel);
+        SmoothScroll.SetEnabled(list, true);
         VirtualizingPanel.SetIsVirtualizing(list, true); VirtualizingPanel.SetVirtualizationMode(list, VirtualizationMode.Recycling);
         var columns = new GridView { AllowsColumnReorder = false, ColumnHeaderContainerStyle = DownloadHeaderStyle() };
         columns.Columns.Add(new() { Header = DownloadSortHeader("Трек / исполнитель", ListSortField.Title), Width = 230, CellTemplate = TrackTemplate() });
@@ -110,6 +113,17 @@ public partial class MainWindow
         columns.Columns.Add(new() { Header = DownloadSortHeader("Прогресс", ListSortField.Progress), Width = 112, CellTemplate = ProgressTemplate() });
         columns.Columns.Add(new() { Header = DownloadSortHeader("Получено / размер", ListSortField.Size), Width = 172, DisplayMemberBinding = new Binding(nameof(DownloadEntry.SizeText)) });
         columns.Columns.Add(new() { Header = DownloadSortHeader("Причина ошибки", ListSortField.Error), Width = 290, CellTemplate = TextTemplate(nameof(DownloadEntry.Error), wrap: true) });
+        list.SizeChanged += (_, e) =>
+        {
+            if (!e.WidthChanged) return;
+            // Reserve the row margins, scrollbar and DPI rounding. Keep the
+            // progress and size columns stable while transfers are running.
+            var available = Math.Max(310, Math.Floor(e.NewSize.Width) - 36
+                - columns.Columns[1].Width - columns.Columns[2].Width - columns.Columns[3].Width);
+            var title = Math.Max(150, Math.Floor(available * .45));
+            columns.Columns[0].Width = title;
+            columns.Columns[4].Width = available - title;
+        };
         list.View = columns; Grid.SetRow(list, 3); grid.Children.Add(list);
         RefreshDownloadCenter();
 
@@ -151,6 +165,7 @@ public partial class MainWindow
         var title = new FrameworkElementFactory(typeof(TextBlock)); title.SetBinding(TextBlock.TextProperty, new Binding(nameof(DownloadEntry.Title))); title.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
         title.SetBinding(ToolTipProperty, new Binding(nameof(DownloadEntry.Title))); panel.AppendChild(title);
         var artist = new FrameworkElementFactory(typeof(TextBlock)); artist.SetBinding(TextBlock.TextProperty, new Binding(nameof(DownloadEntry.Artist))); artist.SetValue(TextBlock.FontSizeProperty, 11.0); artist.SetValue(TextBlock.ForegroundProperty, ThemeManager.Brush("#ADB0BA")); artist.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis); panel.AppendChild(artist);
+        artist.SetBinding(ToolTipProperty, new Binding(nameof(DownloadEntry.Artist)));
         var collection = new FrameworkElementFactory(typeof(TextBlock)); collection.SetBinding(TextBlock.TextProperty, new Binding(nameof(DownloadEntry.CollectionText)));
         collection.SetValue(TextBlock.FontSizeProperty, 11.0); collection.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 4, 0, 0));
         collection.SetValue(TextBlock.ForegroundProperty, ThemeManager.Brush("#BEB5B5"));
@@ -189,6 +204,7 @@ public partial class MainWindow
         _downloadCenterNotice!.Text = DownloadQueueUsesMemoryOnly ? DownloadQueueMemoryOnlyNotice
             : visible ? _downloadQueue.Notice : DownloadQueueState.EmptyNotice;
         RefreshDownloadUnlikeAction();
+        _downloadActionsDirty = false;
         RefreshDownloadSort(force: !_downloadQueue.Running);
         _downloadPauseButton!.IsEnabled = CanPauseActiveDownload;
     }
@@ -237,12 +253,24 @@ public partial class MainWindow
         }
         return bytes;
     }
+    private bool _applyingDownloadProgress, _downloadActionsDirty;
     private void FlushDownloadProgress()
     {
         if (_downloadCts is null || _downloadCts.IsCancellationRequested) return;
-        foreach (var (entry, sink) in _downloadProgress)
-            if (sink.Take() is { } value) entry.Progress(value);
-        RefreshDownloadActivity();
+        _applyingDownloadProgress = true;
+        try
+        {
+            foreach (var (entry, sink) in _downloadProgress)
+                if (sink.Take() is { } value) entry.Progress(value);
+        }
+        finally { _applyingDownloadProgress = false; }
+        // Render the compact indicator once for the whole batch. Re-evaluate
+        // like/pause actions on state changes, never for byte-only updates.
+        if (_section != "download-center" || _downloadActionsDirty || !DownloadQueueBelongsToActiveAccount)
+        { RefreshDownloadActivity(); return; }
+        RefreshTransferProgress();
+        if (_downloadCenterSummary is not null) _downloadCenterSummary.Text = _downloadQueue.Summary;
+        RefreshDownloadSort(force: false);
     }
     private void PauseDownloadQueue()
     {

@@ -203,7 +203,7 @@ public partial class MainWindow
         try
         {
             if (!await WaitForPlaybackRestoreAdmissionAsync(token) || !OwnsRecovery()) return;
-            try { await _offline.RecoverPendingAsync(token); }
+            try { await _offline.RecoverPendingAsync(token, backgroundProbe: true); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or MusicException or CryptographicException or JsonException) { }
             if (OwnsRetry() && await WaitForPlaybackRestoreAdmissionAsync(token) && OwnsRetry())
                 await RestorePlaybackStateAsync(account.Uid);

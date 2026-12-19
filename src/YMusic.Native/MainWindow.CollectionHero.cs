@@ -16,7 +16,6 @@ public partial class MainWindow
     private Visibility _heroSummaryVisibility;
     private Thickness _heroHostMargin, _heroContentMargin, _heroHeadingMargin, _heroToolbarMargin;
     private Panel? _heroHeadingPanel;
-    private double _heroSortComboWidth;
 
     private void ShowCollectionHero(AlbumDetails album, string? fallbackTitle = null)
     {
@@ -47,12 +46,10 @@ public partial class MainWindow
         _heroHeadingPanel = (Panel)host.Parent;
         _heroHeadingMargin = _heroHeadingPanel.Margin;
         _heroToolbarMargin = CollectionToolbar.Margin;
-        _heroSortComboWidth = ListSortCombo.Width;
         // Detail actions and sorting share one existing row. The large title and
         // cover keep the full width instead of buying a separate sort-only row.
         MoveHeroControl(ListSortControls, CollectionToolbar);
         ListSortControls.Margin = new Thickness(12, 0, 0, 4);
-        ListSortCombo.Width = 138;
         if (content is Grid heroSurface)
         {
             MoveHeroControl(BrowseBackButton, heroSurface);
@@ -111,7 +108,6 @@ public partial class MainWindow
         ContentGrid.Margin = _heroContentMargin;
         if (_heroHeadingPanel is not null) _heroHeadingPanel.Margin = _heroHeadingMargin;
         CollectionToolbar.Margin = _heroToolbarMargin;
-        ListSortCombo.Width = _heroSortComboWidth;
         if (FindName("CollectionHero") is ContentControl host) host.Margin = _heroHostMargin;
         _heroSortPlacement = _heroDownloadPlacement = null;
         _heroBackPlacement = _heroFilterPlacement = null;

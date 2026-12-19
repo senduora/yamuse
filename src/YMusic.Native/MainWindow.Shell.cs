@@ -4,6 +4,24 @@ public partial class MainWindow
 {
     private readonly AsyncLocal<bool> _shellCommandActive = new();
 
+    internal void ShowExistingWindow()
+    {
+        if (_closed || _closeCommitInProgress || _fullUninstallCommitting || _startupUpdateRestartRequested
+            || Dispatcher.HasShutdownStarted) return;
+        if (_expandedFullscreenHost?.Window is { IsVisible: true } fullscreen)
+        {
+            if (fullscreen.ShowActivated) fullscreen.Activate();
+            return;
+        }
+        if (_shell is not null) _shell.ShowMainWindow();
+        else
+        {
+            if (!IsVisible) Show();
+            if (WindowState == System.Windows.WindowState.Minimized) WindowState = System.Windows.WindowState.Normal;
+            if (ShowActivated) Activate();
+        }
+    }
+
     private async Task HandleShellCommandAsync(ShellAction action)
     {
         var previous = _shellCommandActive.Value;

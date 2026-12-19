@@ -182,6 +182,8 @@ public partial class MainWindow
     {
         if (_section != "artist-detail" || _artistDetails is not { } artist
             || selected is not null && !artist.TopTracks.Contains(selected)) return;
+        if (!await PrepareRowActivationAsync(waitForMarks: selected?.CanPlay != true)
+            || _section != "artist-detail" || !ReferenceEquals(artist, _artistDetails)) return;
         selected ??= artist.TopTracks.FirstOrDefault(row => row.CanPlay);
         if (selected is null || !selected.CanPlay) return;
         _playbackQueue.SetItems(artist.TopTracks, selected);
