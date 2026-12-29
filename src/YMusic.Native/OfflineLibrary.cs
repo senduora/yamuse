@@ -1207,7 +1207,7 @@ internal sealed partial class OfflineLibrary : IDisposable
             var published = false;
             try
             {
-                if (original is not null) FileSecurityPreservation.PrepareReplacement(original, handle);
+                if (original is not null) FileSecurityPreservation.PrepareReplacement(original, handle, profileData: true);
                 else FileSecurityPreservation.CheckReplacementMetadata(handle);
                 var bytes = System.Text.Encoding.UTF8.GetBytes(serialized);
                 await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);

@@ -112,7 +112,7 @@ internal sealed class UpdateScheduleStore
                 damageRevision = FileSecurityPreservation.GetPersistentRevision(file) ?? throw CheckpointUnavailable();
             }
             BeforeRepairForChecks?.Invoke();
-            using var transaction = GuardedStoreFile.BeginWrite(FilePath, createParents: false);
+            using var transaction = GuardedStoreFile.BeginWrite(FilePath, createParents: false, profileData: true);
             RepairCheckpoint(transaction, bytes, damageRevision, parsed.Document);
             checkpoint = parsed.Value;
             return true;
@@ -120,7 +120,7 @@ internal sealed class UpdateScheduleStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception) { return false; }
     }
     internal void Save(UpdateScheduleCheckpoint checkpoint)
-        => GuardedStoreFile.Write(FilePath, JsonSerializer.SerializeToUtf8Bytes(checkpoint));
+        => GuardedStoreFile.Write(FilePath, JsonSerializer.SerializeToUtf8Bytes(checkpoint), profileData: true);
 
     internal static bool IsOwnedFile(SafeFileHandle file)
     {
@@ -144,7 +144,7 @@ internal sealed class UpdateScheduleStore
         bool admittingAttempt = false, UpdateRateLimitRepair? pendingRepair = null, UpdateCheckFrequency? scheduledFrequency = null,
         DateTimeOffset? admittedAttemptUtc = null)
     {
-        using var transaction = GuardedStoreFile.BeginWrite(FilePath);
+        using var transaction = GuardedStoreFile.BeginWrite(FilePath, profileData: true);
         var parsed = new ParsedCheckpoint(new(), new(), false);
         byte[]? originalBytes = null;
         if (transaction.Exists)

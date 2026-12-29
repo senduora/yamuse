@@ -118,14 +118,14 @@ internal static class GuardedStoreFile
         return bytes;
     }
 
-    internal static void Write(string path, ReadOnlySpan<byte> bytes)
+    internal static void Write(string path, ReadOnlySpan<byte> bytes, bool profileData = false)
     {
-        using var storage = BeginWrite(path);
+        using var storage = BeginWrite(path, profileData: profileData);
         storage.Write(bytes);
     }
 
     internal static WriteTransaction BeginWrite(string path, bool createParents = true, bool deleteAccess = false,
-        bool allowNetworkShare = false, GuardedStoreKind kind = GuardedStoreKind.Regular)
+        bool allowNetworkShare = false, GuardedStoreKind kind = GuardedStoreKind.Regular, bool profileData = false)
     {
         path = UninstallPathGuard.Canonical(path, allowNetworkShare: allowNetworkShare);
         var writer = HoldCanonicalWriteGate(path);
@@ -138,7 +138,7 @@ internal static class GuardedStoreFile
                 if (parents.Complete && recovery.Pending && Recover(recovery).PreserveCurrent)
                     throw recovery.CannotRecover();
                 var original = parents.Complete ? OpenExisting(path, read: true, deleteAccess) : null;
-                return new(path, writer, parents, original, deleteAccess, recovery, allowNetworkShare);
+                return new(path, writer, parents, original, deleteAccess, recovery, allowNetworkShare, profileData);
             }
             catch { parents.Dispose(); throw; }
         }
@@ -195,7 +195,7 @@ internal static class GuardedStoreFile
     }
 
     internal sealed class WriteTransaction(string path, WriteGate writer, UninstallPathGuard.AncestorLease parents,
-        SafeFileHandle? original, bool deleteAccess, GuardedStoreRecovery recovery, bool allowNetworkShare) : IDisposable
+        SafeFileHandle? original, bool deleteAccess, GuardedStoreRecovery recovery, bool allowNetworkShare, bool profileData) : IDisposable
     {
         private FileSecurityPreservation.FileRevision? _originalRevision;
         internal bool Exists => original is not null;
@@ -232,7 +232,7 @@ internal static class GuardedStoreFile
                 var stage = UninstallPathGuard.CreateStagedFile(temporary, writeThrough: true, writeDacl: Exists, deleteOnClose: true);
                 try
                 {
-                    if (original is not null) FileSecurityPreservation.PrepareReplacement(original, stage);
+                    if (original is not null) FileSecurityPreservation.PrepareReplacement(original, stage, profileData);
                     else FileSecurityPreservation.CheckReplacementMetadata(stage);
                     return stage;
                 }

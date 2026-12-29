@@ -270,7 +270,7 @@ internal sealed class PlaybackStateStore
 
     private void WriteAtomic(string accountUid, ReadOnlyMemory<byte> bytes, bool verifyExisting)
     {
-        using var transaction = GuardedStoreFile.BeginWrite(_path);
+        using var transaction = GuardedStoreFile.BeginWrite(_path, profileData: true);
         if (verifyExisting && transaction.Exists)
             _ = ReadSnapshot(transaction.ReadExisting(MaximumBytes) ?? throw new JsonException());
         transaction.Write(bytes.Span, onPublished: handle => RememberSnapshotFile(accountUid, handle, bytes.Span));

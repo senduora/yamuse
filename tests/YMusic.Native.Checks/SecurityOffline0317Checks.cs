@@ -19,6 +19,65 @@ internal static partial class Program
 
     private static async Task CheckSecurityOffline0317()
     {
+        await Run("ProfileOwner: UAC migration accepts only the current user and an unchanged inherited full-control ACL", () =>
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var user = identity.User!;
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var other = new SecurityIdentifier("S-1-5-21-111111111-222222222-333333333-4444");
+            var common = $"(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user.Value})";
+            var acl = AccessList(common);
+            Assert(FileSecurityPreservation.CanMigrateProfileOwner(admins, user, acl, acl.ToArray()), "UAC owner transition refused");
+            Assert(!FileSecurityPreservation.CanMigrateProfileOwner(user, admins, acl, acl)
+                && !FileSecurityPreservation.CanMigrateProfileOwner(other, user, acl, acl)
+                && !FileSecurityPreservation.CanMigrateProfileOwner(admins, other, acl, acl)
+                && !FileSecurityPreservation.CanMigrateProfileOwner(admins, user, [], [])
+                && !FileSecurityPreservation.CanMigrateProfileOwner(admins, user, [2], [2])
+                && !FileSecurityPreservation.CanMigrateProfileOwner(admins, user, acl, AccessList(common + "(A;ID;FR;;;BU)")),
+                "another owner, missing or changed permissions were accepted");
+            foreach (var rules in new[]
+            {
+                "(A;ID;FA;;;BA)", $"(A;ID;FA;;;{user.Value})", $"(A;ID;FA;;;BA)(A;ID;FR;;;{user.Value})",
+                common + "(A;;FR;;;BU)", common + "(A;ID;FR;;;S-1-3-4)", $"(D;ID;WO;;;{user.Value})" + common
+            })
+            {
+                var restricted = AccessList(rules);
+                Assert(!FileSecurityPreservation.CanMigrateProfileOwner(admins, user, restricted, restricted),
+                    "nonstandard or restricted profile permissions were accepted");
+            }
+            return Task.CompletedTask;
+
+            static byte[] AccessList(string rules)
+            {
+                var acl = new RawSecurityDescriptor("D:" + rules).DiscretionaryAcl!;
+                var bytes = new byte[acl.BinaryLength];
+                acl.GetBinaryForm(bytes, 0);
+                return bytes;
+            }
+        });
+        await Run("ProfileOwner: saving a new download and reopening both indexes keeps previous files and settings", async () =>
+        {
+            using var f = new SecurityOfflineFixture("profile-owner");
+            var previous = f.Library.Read().ToArray();
+            var settings = new PreferencesStore(f.Root);
+            settings.Save(new PlayerPreferences { Volume = 0.25 });
+            var track = SecurityOfflineSaveTrack();
+            using (var library = f.Open(SecurityOfflineSaveMedia()))
+            {
+                await library.SaveAsync(track, SecurityOfflineSaveAudio(), default);
+                await library.RememberPlaylistAsync(new PlaylistDetails("fixture", "2", "New playlist", "", 1, [track]),
+                    AudioQuality.Excellent, default);
+            }
+            settings.Merge(p => p with { ConcurrentDownloads = 2 });
+            using var reopened = f.Open();
+            await reopened.RecoverPendingAsync();
+            Assert(reopened.Read().Count == previous.Length + 1 && reopened.Find(track) is not null
+                && reopened.GetPlaylistStatus("fixture", "2").Downloaded == 1 && reopened.GetPlaylists().Count == 2
+                && previous.All(row => SecurityOfflineHash(Path.Combine(f.Music, row.FileName)) == row.Sha256)
+                && File.ReadAllText(f.Foreign) == "foreign file" && !File.Exists(f.SaveJournal)
+                && new PreferencesStore(f.Root).Load() is { Volume: 0.25, ConcurrentDownloads: 2 },
+                "the next download or preferences update lost existing data");
+        });
         await Run("SecurityOffline0317: crash staging and both index boundaries recover audio and snapshots idempotently", async () =>
         {
             foreach (var point in new[] { "after-stage", "after-playlist-commit", "after-library-commit", "after-delete" })

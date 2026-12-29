@@ -111,7 +111,7 @@ internal sealed class ListSortStore(string directory)
 
     internal Dictionary<string, ListSortRule> SaveChanges(IReadOnlyDictionary<string, ListSortRule> changes)
     {
-        using var storage = GuardedStoreFile.BeginWrite(_path);
+        using var storage = GuardedStoreFile.BeginWrite(_path, profileData: true);
         var rules = ReadRules(storage.ReadExisting(MaximumFileBytes));
         foreach (var (context, rule) in changes)
             if (ValidContext(context) && rule is not null && Enum.IsDefined(rule.Field))

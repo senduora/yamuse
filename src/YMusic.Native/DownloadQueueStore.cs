@@ -147,7 +147,7 @@ internal sealed class DownloadQueueStore
         lock (_state)
         {
             if (revision != _state.Revision) return false;
-            using var storage = GuardedStoreFile.BeginWrite(_path);
+            using var storage = GuardedStoreFile.BeginWrite(_path, profileData: true);
             if (storage.Exists)
             {
                 var existing = storage.ReadExisting(MaximumBytes);
@@ -267,7 +267,7 @@ internal sealed class DownloadQueueStore
         {
             ++_state.Revision;
             // A published tombstone prevents restoration even if deleting it fails.
-            using var storage = GuardedStoreFile.BeginWrite(_path, createParents: false);
+            using var storage = GuardedStoreFile.BeginWrite(_path, createParents: false, profileData: true);
             storage.Write(ClearedQueue, clear: true, retainClearMarkerOnDeleteFailure: true);
             _knownCheckpoint = null;
         }

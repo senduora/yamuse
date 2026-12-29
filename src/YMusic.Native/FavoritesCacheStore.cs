@@ -218,7 +218,7 @@ internal sealed class FavoritesCacheStore
     {
         _ = UninstallPathGuard.Canonical(path);
         using var location = SafeDirectoryScope.Acquire(_directory, create: true)!;
-        using var storage = GuardedStoreFile.BeginWrite(path);
+        using var storage = GuardedStoreFile.BeginWrite(path, profileData: true);
         using (var existing = storage.OpenExisting())
             if (existing is not null) ValidateChecked(existing, path, directory: false);
         using var staged = storage.Stage(bytes);

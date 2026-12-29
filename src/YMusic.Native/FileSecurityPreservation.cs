@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace YMusic.Native;
@@ -69,7 +71,7 @@ internal static class FileSecurityPreservation
         return false;
     }
 
-    internal static void PrepareReplacement(SafeFileHandle source, SafeFileHandle destination)
+    internal static void PrepareReplacement(SafeFileHandle source, SafeFileHandle destination, bool profileData = false)
     {
         // A stage can inherit EFS or compression from its parent. Reject EFS
         // and match the original's native compression before writing any bytes.
@@ -80,8 +82,7 @@ internal static class FileSecurityPreservation
         PreserveCompression(destination, original, staged);
         if ((GetVolumeFlags(source) & PersistentAcls) != 0)
         {
-            CheckOwnerAndGroup(source, destination);
-            CopyDacl(source, destination);
+            PrepareAccessControl(source, destination, profileData);
             // These components use READ_CONTROL. Check the prepared descriptor
             // after the DACL is applied, and refuse a policy we cannot preserve.
             if (!ReadLabelAndScope(source).AsSpan().SequenceEqual(ReadLabelAndScope(destination)))
@@ -385,45 +386,84 @@ internal static class FileSecurityPreservation
         return entries;
     }
 
-    private static void CheckOwnerAndGroup(SafeFileHandle source, SafeFileHandle destination)
+    private static void PrepareAccessControl(SafeFileHandle source, SafeFileHandle destination, bool profileData)
     {
-        var result = GetSecurityInfo(source, FileObject, OwnerAndGroupInformation, out var owner, out var group,
-            IntPtr.Zero, IntPtr.Zero, out var descriptor);
+        const uint sections = OwnerAndGroupInformation | DaclInformation;
+        var result = GetSecurityInfo(source, FileObject, sections, out var owner, out var group,
+            out var dacl, IntPtr.Zero, out var descriptor);
         if (result != 0) throw DaclError((int)result);
         try
         {
-            result = GetSecurityInfo(destination, FileObject, OwnerAndGroupInformation, out var stagedOwner, out var stagedGroup,
-                IntPtr.Zero, IntPtr.Zero, out var stagedDescriptor);
+            result = GetSecurityInfo(destination, FileObject, sections, out var stagedOwner, out var stagedGroup,
+                out var stagedDacl, IntPtr.Zero, out var stagedDescriptor);
             if (result != 0) throw DaclError((int)result);
             try
             {
-                if (!SameSid(owner, stagedOwner) || !SameSid(group, stagedGroup))
+                if (!SameSid(group, stagedGroup))
                     throw new UnsupportedMetadataException(ReplacementMetadata.Security);
+                if (SameSid(owner, stagedOwner))
+                {
+                    var protection = IsDaclUnprotected(descriptor) ? UnprotectedDaclInformation : ProtectedDaclInformation;
+                    result = SetSecurityInfo(destination, FileObject, DaclInformation | protection,
+                        IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
+                    if (result != 0) throw DaclError((int)result);
+                    return;
+                }
+
+                // With UAC re-enabled, a user's files created earlier under
+                // Administrators can have the same inherited permissions but
+                // a different default owner. Only accept the stage as-is.
+                if (!profileData || owner == IntPtr.Zero || stagedOwner == IntPtr.Zero || !HasSingleLink(source)
+                    || !IsDaclUnprotected(descriptor) || !IsDaclUnprotected(stagedDescriptor)
+                    || !CanMigrateProfileOwner(new SecurityIdentifier(owner), new SecurityIdentifier(stagedOwner),
+                        ReadDacl(dacl), ReadDacl(stagedDacl)))
+                    throw new UnsupportedMetadataException(ReplacementMetadata.Security);
+
+                // Check effective rights against the held original without
+                // changing its security descriptor, even if publication fails.
+                const uint access = (uint)(FileSystemRights.TakeOwnership | FileSystemRights.ChangePermissions);
+                using var grant = ReOpenFile(source, access, (uint)(FileShare.ReadWrite | FileShare.Delete), 0);
+                if (grant.IsInvalid) throw new UnsupportedMetadataException(ReplacementMetadata.Security);
             }
             finally { _ = LocalFree(stagedDescriptor); }
         }
         finally { _ = LocalFree(descriptor); }
     }
 
+    private static bool IsDaclUnprotected(IntPtr descriptor)
+    {
+        if (!GetSecurityDescriptorControl(descriptor, out var control, out _)) throw LastIoError();
+        return (control & DaclProtected) == 0;
+    }
+
+    internal static bool CanMigrateProfileOwner(SecurityIdentifier owner, SecurityIdentifier stagedOwner,
+        byte[] dacl, byte[] stagedDacl)
+    {
+        if (!owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+            || dacl.Length == 0 || !dacl.AsSpan().SequenceEqual(stagedDacl)) return false;
+        using var identity = WindowsIdentity.GetCurrent();
+        if (identity.User is not { } user || !stagedOwner.Equals(user)) return false;
+
+        // Refuse custom and owner-relative policies. Both principals must
+        // already have unconditional full control, independent of ownership.
+        RawAcl rules;
+        try { rules = new RawAcl(dacl, 0); }
+        catch (ArgumentException) { return false; }
+        var userFull = false;
+        var adminsFull = false;
+        foreach (var entry in rules)
+        {
+            if (entry is not CommonAce { AceType: AceType.AccessAllowed, AceFlags: AceFlags.Inherited } ace
+                || ace.SecurityIdentifier.Value == "S-1-3-4") return false; // OWNER RIGHTS
+            if (ace.AccessMask != (int)FileSystemRights.FullControl) continue;
+            userFull |= ace.SecurityIdentifier.Equals(stagedOwner);
+            adminsFull |= ace.SecurityIdentifier.Equals(owner);
+        }
+        return userFull && adminsFull;
+    }
+
     private static bool SameSid(IntPtr first, IntPtr second) => first == second
         || first != IntPtr.Zero && second != IntPtr.Zero && EqualSid(first, second);
-
-    internal static void CopyDacl(SafeFileHandle source, SafeFileHandle destination)
-    {
-        var result = GetSecurityInfo(source, FileObject, DaclInformation, IntPtr.Zero, IntPtr.Zero, out var dacl,
-            IntPtr.Zero, out var descriptor);
-        if (result != 0) throw DaclError((int)result);
-        try
-        {
-            if (!GetSecurityDescriptorControl(descriptor, out var control, out _))
-                throw DaclError(Marshal.GetLastWin32Error());
-
-            var protection = (control & DaclProtected) != 0 ? ProtectedDaclInformation : UnprotectedDaclInformation;
-            result = SetSecurityInfo(destination, FileObject, DaclInformation | protection, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero);
-            if (result != 0) throw DaclError((int)result);
-        }
-        finally { _ = LocalFree(descriptor); }
-    }
 
     private static IOException DaclError(int error) => new("Не удалось сохранить права доступа к файлу.", new Win32Exception(error));
     private static IOException LastIoError() => DaclError(Marshal.GetLastWin32Error());
@@ -466,15 +506,7 @@ internal static class FileSecurityPreservation
 
     [DllImport("advapi32.dll", ExactSpelling = true)]
     private static extern uint GetSecurityInfo(SafeFileHandle handle, uint objectType, uint securityInfo,
-        IntPtr owner, IntPtr group, out IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
-
-    [DllImport("advapi32.dll", ExactSpelling = true)]
-    private static extern uint GetSecurityInfo(SafeFileHandle handle, uint objectType, uint securityInfo,
         IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
-
-    [DllImport("advapi32.dll", ExactSpelling = true)]
-    private static extern uint GetSecurityInfo(SafeFileHandle handle, uint objectType, uint securityInfo,
-        out IntPtr owner, out IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
 
     [DllImport("advapi32.dll", ExactSpelling = true)]
     private static extern uint GetSecurityInfo(SafeFileHandle handle, uint objectType, uint securityInfo,

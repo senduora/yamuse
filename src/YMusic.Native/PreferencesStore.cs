@@ -95,7 +95,7 @@ internal sealed class PreferencesStore
     {
         var directory = Path.GetDirectoryName(FilePath)!;
         var id = Guid.NewGuid().ToString("N");
-        using var storage = GuardedStoreFile.BeginWrite(FilePath);
+        using var storage = GuardedStoreFile.BeginWrite(FilePath, profileData: true);
         SafeFileHandle? staged = null;
         SafeFileHandle? backup = null;
         var published = false;
