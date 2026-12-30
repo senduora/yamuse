@@ -549,6 +549,7 @@ internal static partial class Program
         await CheckFrontendLoad();
         await CheckTransferMaintenance015();
         await CheckTrackWave015();
+        await CheckWaveRepetition();
         await CheckInfiniteMix060();
         await CheckCoverAccent015();
         await CheckAmbientBackdrop015();

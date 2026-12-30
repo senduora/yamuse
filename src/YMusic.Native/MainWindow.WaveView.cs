@@ -61,7 +61,13 @@ public partial class MainWindow
         WaveModeCaption.Text = byTrack ? "По треку «" + _waveSeedTrack?.Title + "»" : byAlbum ? "По альбому «" + _waveSeedAlbum?.Title + "»" : collection ? "Ваша коллекция задаёт настроение" : "Музыка, которая подходит именно вам";
         WaveModeCaption.ToolTip = WaveModeCaption.Text;
         var ownWave = IsCurrentWaveView;
-        var track = ownWave && _current is not null && IsWaveTrackInView(_current) ? _current : ownWave ? _waveTracks.FirstOrDefault() : null;
+        TrackRow? track = null;
+        if (ownWave)
+        {
+            if (_current is not null && IsWaveTrackInView(_current)) track = _current;
+            else if (AvoidWaveRepeats(_waveViewMode)) track = _waveTracks.FirstOrDefault(row => !_playedWaveIds.Contains(WaveTrackId(row)));
+            else track = _waveTracks.FirstOrDefault();
+        }
         WaveTrackTitle.Text = track?.Title ?? (_waveStarting ? "Подбираем музыку…" : "Откройте свою музыку заново");
         WaveTrackArtist.Text = track?.Artist ?? (byTrack ? _waveSeedTrack?.Artist : byAlbum ? _waveSeedAlbum?.Subtitle : collection ? "Любимые треки и близкая вам музыка" : "Персональные рекомендации Яндекса");
         if (!ReferenceEquals(track, _waveHeroTrack))

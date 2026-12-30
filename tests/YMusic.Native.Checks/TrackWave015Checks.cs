@@ -1309,6 +1309,7 @@ internal static partial class Program
         internal List<(string Type, string? Track)> Feedback { get; } = [];
         internal List<(string Session, string Batch, string Type, string? Track)> FeedbackSources { get; } = [];
         internal List<string> MoreSessions { get; } = [];
+        internal Queue<string> WaveReplies { get; } = new();
         internal bool HoldNext, HoldMore, FailNext, RenewMore;
         internal Func<int, bool>? MoreAvailability { get; init; }
         internal Func<int, bool>? StartAvailability { get; init; }
@@ -1338,6 +1339,7 @@ internal static partial class Program
                     var ordinal = ++_sessions;
                     if (HoldNext) { HoldNext = false; Entered.TrySetResult(); await Release.Task; }
                     if (FailNext) { FailNext = false; return Json("{}", HttpStatusCode.ServiceUnavailable); }
+                    if (WaveReplies.TryDequeue(out var reply)) return Json(reply);
                     return Json(TwBatch("tw-" + ordinal, "first-" + ordinal, 800 + ordinal,
                         available: ordinal == UnavailableStart ? static _ => false : StartAvailability, longTrack: LongStartTrack));
                 }
@@ -1347,6 +1349,7 @@ internal static partial class Program
                     if (HoldMore) { HoldMore = false; Entered.TrySetResult(); await Release.Task; }
                     if (MoreFailures > 0) { MoreFailures--; return Json("{}", HttpStatusCode.ServiceUnavailable); }
                     if (RenewMore) { RenewMore = false; return Json("{\"result\":{\"unknownSession\":true}}"); }
+                    if (WaveReplies.TryDequeue(out var reply)) return Json(reply);
                     if (UnavailableMore > 0)
                     {
                         UnavailableMore--;

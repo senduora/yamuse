@@ -38,14 +38,21 @@ internal sealed partial class MusicApi
         ThrowIfWaveReset(generation, cancellationToken);
         var batch = await NewWaveBatchAsync(session, [], mode, trackSeedId, albumSeedId, cancellationToken).ConfigureAwait(false);
         ThrowIfWaveReset(generation, cancellationToken);
-        return new(batch with { Station = new object() }, WaveOwner(session), generation);
+        return CreateWaveCandidate(batch with { Station = new object() }, [], WaveOwner(session), generation);
+    }
+
+    // An initial page may contain only repeats. Keep any follow-up pages
+    // tentative too, so cancelling the start cannot replace the active station.
+    internal Task<WaveCandidate> ContinueWaveCandidateAsync(Session session, WaveCandidate candidate, CancellationToken cancellationToken)
+    {
+        ThrowIfWaveReset(candidate.Generation, cancellationToken);
+        if (!ReferenceEquals(candidate.State.Owner, WaveOwner(session)))
+            throw new OperationCanceledException("Запрос волны отменён после смены входа.", cancellationToken);
+        return RequestWavePageAsync(session, candidate.State, candidate.Generation, cancellationToken);
     }
 
     internal RadioBatch AcceptWave(WaveCandidate candidate, CancellationToken cancellationToken)
-    {
-        CommitWaveBatch(candidate.Batch, [], candidate.Account, candidate.Generation, cancellationToken);
-        return candidate.Batch;
-    }
+        => CommitWaveBatch(candidate, cancellationToken);
 
     /// <summary>
     /// Gets another server batch. Its SessionId can change when the server has
@@ -74,42 +81,35 @@ internal sealed partial class MusicApi
                     && (station is null ? current.SessionId == sessionId : ReferenceEquals(current.Station, station))
                     ? current : throw new MusicException("Сессия Моей волны больше не активна. Запустите волну заново.");
             }
-            using var content = WaveJson(new { queue = state.Received });
-            using var json = await ApiAsync(HttpMethod.Post,
-                $"/rotor/session/{CatalogId(state.SessionId)}/tracks", session, content, cancellationToken).ConfigureAwait(false);
-            ThrowIfWaveReset(generation, cancellationToken);
-            var result = Result(json);
-            if (result.ValueKind != JsonValueKind.Object) throw WaveFormatError();
-            RadioBatch batch;
-            if (Bool(result, "unknownSession"))
-            {
-                batch = await NewWaveBatchAsync(session, state.Received, state.Mode, state.TrackSeedId, state.AlbumSeedId, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                if (!result.TryGetProperty("sequence", out var sequence) || sequence.ValueKind != JsonValueKind.Array)
-                {
-                    if (!Bool(result, "terminated")) throw WaveFormatError();
-                    batch = await NewWaveBatchAsync(session, state.Received, state.Mode, state.TrackSeedId, state.AlbumSeedId, cancellationToken).ConfigureAwait(false);
-                }
-                else if (sequence.GetArrayLength() == 0)
-                {
-                    // Exactly one renewal attempt, preserving only the bounded
-                    // received queue. No local shuffle or synthesized tracks.
-                    batch = await NewWaveBatchAsync(session, state.Received, state.Mode, state.TrackSeedId, state.AlbumSeedId, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    if (result.TryGetProperty("radioSessionId", out var returnedSession) && JsonString(returnedSession) != state.SessionId)
-                        throw WaveFormatError();
-                    batch = ReadWaveBatch(result, state.SessionId, state.Mode, state.TrackSeedId, state.AlbumSeedId);
-                }
-            }
-            batch = batch with { Station = state.Station };
-            CommitWaveBatch(batch, state.Received, state.Owner, generation, cancellationToken, expectedStation: state.Station);
-            return batch;
+            var candidate = await RequestWavePageAsync(session, state, generation, cancellationToken).ConfigureAwait(false);
+            return CommitWaveBatch(candidate, cancellationToken, expectedStation: state.Station);
         }
         finally { _waveGate.Release(); }
+    }
+
+    private async Task<WaveCandidate> RequestWavePageAsync(Session session, WaveState state, long generation, CancellationToken cancellationToken)
+    {
+        using var content = WaveJson(new { queue = state.Received });
+        using var json = await ApiAsync(HttpMethod.Post,
+            $"/rotor/session/{CatalogId(state.SessionId)}/tracks", session, content, cancellationToken).ConfigureAwait(false);
+        ThrowIfWaveReset(generation, cancellationToken);
+        var result = Result(json);
+        if (result.ValueKind != JsonValueKind.Object) throw WaveFormatError();
+        var hasSequence = result.TryGetProperty("sequence", out var sequence) && sequence.ValueKind == JsonValueKind.Array;
+        RadioBatch batch;
+        if (Bool(result, "unknownSession") || (hasSequence ? sequence.GetArrayLength() == 0 : Bool(result, "terminated")))
+        {
+            // Exactly one renewal, with the same seed and bounded received queue.
+            batch = await NewWaveBatchAsync(session, state.Received, state.Mode, state.TrackSeedId, state.AlbumSeedId, cancellationToken).ConfigureAwait(false);
+            ThrowIfWaveReset(generation, cancellationToken);
+        }
+        else
+        {
+            if (!hasSequence || result.TryGetProperty("radioSessionId", out var returnedSession) && JsonString(returnedSession) != state.SessionId)
+                throw WaveFormatError();
+            batch = ReadWaveBatch(result, state.SessionId, state.Mode, state.TrackSeedId, state.AlbumSeedId);
+        }
+        return CreateWaveCandidate(batch with { Station = state.Station }, state.Received, state.Owner, generation);
     }
 
     /// <summary>
@@ -216,8 +216,7 @@ internal sealed partial class MusicApi
         lock (_waveSync)
             if (generation != _waveGeneration) throw new OperationCanceledException("Запрос Моей волны отменён после сброса входа.", cancellationToken);
     }
-    private void CommitWaveBatch(RadioBatch batch, IReadOnlyList<string> received, object owner, long generation,
-        CancellationToken cancellationToken, object? expectedStation = null)
+    private static WaveCandidate CreateWaveCandidate(RadioBatch batch, IReadOnlyList<string> received, object owner, long generation)
     {
         var tail = new List<string>(received);
         foreach (var track in batch.Tracks)
@@ -226,12 +225,17 @@ internal sealed partial class MusicApi
             tail.Add(track.RequestId);
             if (tail.Count > WaveQueueLimit) tail.RemoveAt(0);
         }
+        return new(batch, new(batch.SessionId, tail.ToArray(), batch.Mode, batch.TrackSeedId, batch.AlbumSeedId, owner, batch.Station!), generation);
+    }
+    private RadioBatch CommitWaveBatch(WaveCandidate candidate, CancellationToken cancellationToken, object? expectedStation = null)
+    {
         lock (_waveSync)
         {
-            ThrowIfWaveReset(generation, cancellationToken);
+            ThrowIfWaveReset(candidate.Generation, cancellationToken);
             if (expectedStation is not null && !ReferenceEquals(expectedStation, _waveState?.Station))
                 throw new OperationCanceledException("Активная волна сменилась.", cancellationToken);
-            _waveState = new(batch.SessionId, tail.ToArray(), batch.Mode, batch.TrackSeedId, batch.AlbumSeedId, owner, batch.Station!);
+            _waveState = candidate.State;
+            return candidate.Batch;
         }
     }
     // Collection seed is supplied by the service's stations/list response, not a
@@ -256,6 +260,6 @@ internal sealed partial class MusicApi
     };
     private static StringContent WaveJson(object value) => new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
     private static MusicException WaveFormatError() => new("Изменился формат ответа Моей волны. Выдача не была принята.");
-    internal sealed record WaveCandidate(RadioBatch Batch, object Account, long Generation);
-    private sealed record WaveState(string SessionId, string[] Received, WaveMode Mode, string? TrackSeedId, string? AlbumSeedId, object Owner, object Station);
+    internal sealed record WaveCandidate(RadioBatch Batch, WaveState State, long Generation);
+    internal sealed record WaveState(string SessionId, string[] Received, WaveMode Mode, string? TrackSeedId, string? AlbumSeedId, object Owner, object Station);
 }

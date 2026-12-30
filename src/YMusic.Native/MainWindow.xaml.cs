@@ -308,7 +308,11 @@ public partial class MainWindow : Window
         TrackRow? lyricsToReload = null;
         if (_account?.Uid != account.Uid)
         {
-            if (_account is not null) SuspendDownloadQueueForAccountChange();
+            if (_account is not null)
+            {
+                SuspendDownloadQueueForAccountChange();
+                ResetAccountWave();
+            }
             _accountGeneration++;
             ResetAccountCancellation();
             _playCts?.Cancel();
@@ -979,7 +983,7 @@ public partial class MainWindow : Window
                 intent.Token.ThrowIfCancellationRequested();
                 await ExtendWaveQueueAsync().WaitAsync(intent.Token);
                 if (!CanContinue()) return;
-                if (supersededRefill && PeekPlayableNext(automatic, excluded) is null)
+                if (supersededRefill && !wait.NoNewTracks && PeekPlayableNext(automatic, excluded) is null)
                     await ExtendWaveQueueAsync().WaitAsync(intent.Token);
             }
             catch (OperationCanceledException) when (intent.IsCancellationRequested) { return; }
@@ -995,6 +999,12 @@ public partial class MainWindow : Window
             knownNext = PeekPlayableNext(automatic, excluded);
             if (!CanTakeTarget(knownNext, wait.NaturalEndDuringWait)) return;
             next = knownNext;
+            if (next is null && wait.NoNewTracks)
+            {
+                if ((automatic || wait.NaturalEndDuringWait) && !_player.IsPlaying) StopCompletedQueue(NoNewWaveTracks);
+                else SetStatus(NoNewWaveTracks);
+                return;
+            }
             if (!automatic && next is null && wait.NaturalEndDuringWait && !_player.IsPlaying)
             {
                 StopCompletedQueue();

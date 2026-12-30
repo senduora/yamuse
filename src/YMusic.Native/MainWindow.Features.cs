@@ -11,6 +11,11 @@ public partial class MainWindow
     private readonly List<TrackRow> _favoritesCache = [];
     private readonly List<TrackRow> _waveTracks = [];
     private readonly ConditionalWeakTable<TrackRow, WaveSource> _waveSources = new();
+    // Only actual starts survive a change of station. Pending recommendations
+    // belong to the current queue and must not count as listening history.
+    private readonly HashSet<string> _playedWaveIds = new(StringComparer.Ordinal);
+    private const int MaximumWaveBatches = 3;
+    private const string NoNewWaveTracks = "Пока нет новых доступных треков. Попробуйте запустить волну позже.";
     private readonly OfflineLibrary _offline;
     private CancellationTokenSource? _featureCts;
     private CancellationTokenSource? _downloadCts;
@@ -42,6 +47,7 @@ public partial class MainWindow
     {
         internal CancellationTokenSource Cancellation => Owner.Request;
         internal bool NaturalEndDuringWait { get; set; }
+        internal bool NoNewTracks { get; set; }
     }
 
     private void InitializeFeatures()
@@ -209,17 +215,29 @@ public partial class MainWindow
             if (!CanAccept()) return;
             SetStatus(mode switch { WaveMode.Track => "Подбираем волну по треку…", WaveMode.Album => "Подбираем волну по альбому…", _ => "Подбираем треки Моей волны…" });
             MusicApi.WaveCandidate? candidate = null;
-            if (cached is null)
+            var useCache = cached is not null;
+            var requested = 0;
+            TrackRow[] playable;
+            do
             {
-                var session = await EnsureSessionAsync(cts.Token);
+                if (!useCache)
+                {
+                    var session = await EnsureSessionAsync(cts.Token);
+                    if (!CanAccept()) return;
+                    candidate = candidate is null
+                        ? await _api.RequestWaveAsync(session, cts.Token, mode, mode == WaveMode.Track ? seed : null,
+                            mode == WaveMode.Album ? albumSeed : null)
+                        : await _api.ContinueWaveCandidateAsync(session, candidate, cts.Token);
+                    if (!CanAccept()) return;
+                    requested++;
+                }
+                await PreparePlaybackIndex().WaitAsync(cts.Token);
                 if (!CanAccept()) return;
-                candidate = await _api.RequestWaveAsync(session, cts.Token, mode, mode == WaveMode.Track ? seed : null,
-                    mode == WaveMode.Album ? albumSeed : null);
+                playable = SelectWaveRecommendations(candidate?.Batch, extending: false);
                 if (!CanAccept()) return;
+                useCache = false;
             }
-            await PreparePlaybackIndex().WaitAsync(cts.Token);
-            if (!CanAccept()) return;
-            var playable = WavePlayableTracks(candidate?.Batch.Tracks ?? _waveTracks);
+            while (playable.Length == 0 && AvoidWaveRepeats(mode) && requested < MaximumWaveBatches);
             TrackRow? first = null;
             foreach (var track in playable)
             {
@@ -238,15 +256,16 @@ public partial class MainWindow
             }
             if (first is null || admission is null)
             {
-                SetStatus("Сервис не выдал доступных треков. Нажмите «Новая волна».", true);
+                SetStatus(AvoidWaveRepeats(mode) ? NoNewWaveTracks
+                    : "Сервис не выдал доступных треков. Нажмите «Новая волна».", true);
                 return;
             }
-            var batch = cached ?? _api.AcceptWave(candidate!, cts.Token);
+            var batch = candidate is null ? cached! : _api.AcceptWave(candidate, cts.Token);
             _waveStartCts = null;
-            if (cached is null)
+            if (candidate is not null)
             {
                 _waveTracks.Clear();
-                AddWaveBatch(batch);
+                AddWaveBatch(WaveViewBatch(batch, playable));
                 QueueWaveFeedback(batch.SessionId, batch.BatchId, "radioStarted", null, 0);
             }
             _playbackQueue.SetItems(playable, first);
@@ -292,6 +311,40 @@ public partial class MainWindow
 
     private bool IsContinuableWaveTrack(TrackRow? track) => track is not null && _waveBatch?.Station is { } station
         && _waveSources.TryGetValue(track, out var source) && ReferenceEquals(station, source.Station);
+
+    private static bool AvoidWaveRepeats(WaveMode mode) => mode is WaveMode.Personal or WaveMode.Collection;
+
+    // The same recording can arrive as "track" or "track:album". Leave the
+    // original ID and request ID untouched for playback, feedback and API queue.
+    private static string WaveTrackId(TrackRow row)
+    {
+        var separator = row.Id.IndexOf(':');
+        return separator > 0 ? row.Id[..separator] : row.Id;
+    }
+
+    private TrackRow[] SelectWaveRecommendations(RadioBatch? incoming, bool extending)
+    {
+        var playable = WavePlayableTracks(incoming?.Tracks ?? _waveTracks);
+        if (!AvoidWaveRepeats(incoming?.Mode ?? _waveViewMode)) return playable;
+        // The cache already passed admission. Preserve its exact unplayed
+        // occurrences, including explicit duplicates, when resuming it.
+        if (incoming is null)
+            return playable.Where(row => !_playedWaveIds.Contains(WaveTrackId(row))).ToArray();
+        var queued = new HashSet<string>(StringComparer.Ordinal);
+        if (extending)
+        {
+            foreach (var row in _queue) queued.Add(WaveTrackId(row));
+            foreach (var row in _waveTracks) queued.Add(WaveTrackId(row));
+        }
+        return playable.Where(row =>
+        {
+            var id = WaveTrackId(row);
+            return !_playedWaveIds.Contains(id) && queued.Add(id);
+        }).ToArray();
+    }
+
+    private static RadioBatch WaveViewBatch(RadioBatch batch, TrackRow[] playable)
+        => AvoidWaveRepeats(batch.Mode) ? batch with { Tracks = playable } : batch;
 
     private TrackRow[] WavePlayableTracks(IReadOnlyList<TrackRow> tracks)
     {
@@ -346,10 +399,9 @@ public partial class MainWindow
         try
         {
             var session = await EnsureSessionAsync(cts.Token);
-            // A batch can contain only unavailable tracks. Advance the service's
-            // received list, but limit consecutive requests while it stays empty.
-            const int maximumBatches = 3;
-            for (var attempt = 0; attempt < maximumBatches && OwnsWave(); attempt++)
+            // Keep the server's received queue moving even when a whole batch
+            // is unavailable or repeated, without polling indefinitely.
+            for (var attempt = 0; attempt < MaximumWaveBatches && OwnsWave(); attempt++)
             {
                 var batch = await _api.MoreWaveAsync(session, previousBatch, cts.Token);
                 if (!OwnsWave()) return;
@@ -358,8 +410,13 @@ public partial class MainWindow
                     await PreparePlaybackIndex().WaitAsync(cts.Token);
                     if (!OwnsWave()) return;
                 }
-                var playable = WavePlayableTracks(batch.Tracks);
+                var playable = SelectWaveRecommendations(batch, extending: true);
                 if (!OwnsWave()) return;
+                var renewed = batch.SessionId != previousBatch.SessionId;
+                // A prefetch can receive the very page still playing. Wait for
+                // the next playback action instead of polling it in a tight loop.
+                if (playable.Length == 0 && AvoidWaveRepeats(batch.Mode) && !WaitingForWaveAdvance
+                    && !renewed && batch.BatchId == previousBatch.BatchId) return;
                 var version = _playbackQueue.Version;
                 var queueInput = playable.Length > 0 && _section == "queue" ? CaptureQueueInputStamp() : (QueueInputStamp?)null;
                 if (playable.Length > 0)
@@ -370,18 +427,19 @@ public partial class MainWindow
                     if (_waveStartCts is { IsCancellationRequested: false } && _waveStartQueueVersion == version)
                         _waveStartQueueVersion = _playbackQueue.Version;
                 }
-                var renewed = batch.SessionId != previousBatch.SessionId;
-                previousBatch = batch;
-                AddWaveBatch(batch);
+                previousBatch = WaveViewBatch(batch, playable);
+                AddWaveBatch(previousBatch);
                 if (renewed) QueueWaveFeedback(batch.SessionId, batch.BatchId, "radioStarted", null, 0);
                 if (playable.Length > 0)
                 {
                     RefreshExpandedQueueCore(version);
                     RefreshPlaybackViewCore(queueInput);
                 }
-                if (_section == "wave" && IsCurrentWaveView) ShowRows(_waveTracks);
+                if (previousBatch.Tracks.Count > 0 && _section == "wave" && IsCurrentWaveView) ShowRows(_waveTracks);
                 if (playable.Length > 0) return;
             }
+            if (OwnsWave() && AvoidWaveRepeats(previousBatch.Mode) && _waveAdvanceWait is { } wait && OwnsWaveAdvance(wait))
+                wait.NoNewTracks = true;
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (OwnsWave()) ShowError(ex); }
@@ -390,6 +448,7 @@ public partial class MainWindow
     private void BeginWaveListening(TrackRow track)
     {
         if (!_waveSources.TryGetValue(track, out var source)) return;
+        if (AvoidWaveRepeats(source.Mode)) _playedWaveIds.Add(WaveTrackId(track));
         _waveListening = new(track, source.SessionId, source.BatchId, new Stopwatch());
         QueueWaveFeedback(source.SessionId, source.BatchId, "trackStarted", track.Id, 0);
     }
@@ -478,9 +537,19 @@ public partial class MainWindow
         CancelNextPreparation();
         ClearPendingAutoFavorites();
         CloseDiscovery();
-        _waveListening?.Clock.Stop(); _waveListening = null;
-        _api.ResetWaveState(); _favoritesCache.Clear(); _waveTracks.Clear(); _waveSources.Clear(); _waveBatch = null;
+        ResetAccountWave();
+        _favoritesCache.Clear();
         NavigateSection("favorites", "Мне нравится", remember: false);
+    }
+    private void ResetAccountWave()
+    {
+        _waveListening?.Clock.Stop(); _waveListening = null;
+        _fadingWaveListening?.Clock.Stop(); _fadingWaveListening = null;
+        _api.ResetWaveState();
+        _playedWaveIds.Clear();
+        _waveTracks.Clear();
+        _waveSources.Clear();
+        _waveBatch = null;
     }
     private void CloseFeatures()
     {
