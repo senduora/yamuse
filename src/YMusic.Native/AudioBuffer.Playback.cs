@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -40,9 +41,15 @@ internal sealed partial class AudioBuffer
                     if (from == 0 && range.Length is { } completeLength
                         && (count == completeLength || (count == ProgressiveAudio.ChunkBytes && version.EntityTag is not null)))
                     {
-                        var bytes = await ReadRangeBodyAsync(response, audio, 0, count, token).ConfigureAwait(false);
-                        readingHttp = false;
-                        return await OpenProgressiveAsync(audio, version, completeLength, bytes, progress, token).ConfigureAwait(false);
+                        var firstChunk = ArrayPool<byte>.Shared.Rent(count);
+                        try
+                        {
+                            var bytes = firstChunk.AsMemory(0, count);
+                            await ReadRangeIntoAsync(response, audio, 0, bytes, token).ConfigureAwait(false);
+                            readingHttp = false;
+                            return await OpenProgressiveAsync(audio, version, completeLength, bytes, progress, token).ConfigureAwait(false);
+                        }
+                        finally { ArrayPool<byte>.Shared.Return(firstChunk, clearArray: true); }
                     }
 
                     // The selected subrange cannot initialize the fixed-size progressive buffer.
@@ -82,14 +89,14 @@ internal sealed partial class AudioBuffer
     }
 
     private async Task<PlaybackInput> OpenProgressiveAsync(AudioDescriptor audio, PlaybackRepresentation version, long length,
-        byte[] bytes, IProgress<AudioProgress>? progress, CancellationToken token)
+        ReadOnlyMemory<byte> bytes, IProgress<AudioProgress>? progress, CancellationToken token)
     {
         var file = await CreateBufferedFileAsync(audio, FileOptions.RandomAccess, token).ConfigureAwait(false);
         ProgressiveAudio? resource = null;
         try
         {
             token.ThrowIfCancellationRequested();
-            resource = new ProgressiveAudio(this, audio, length, file, bytes, version, progress, token);
+            resource = new ProgressiveAudio(this, audio, length, file, bytes.Span, version, progress, token);
             progress?.Report(new(bytes.Length, length));
             token.ThrowIfCancellationRequested();
             return new(resource.Uri, file.Path, resource);
@@ -183,6 +190,16 @@ internal sealed partial class AudioBuffer
     internal async Task<byte[]> ReadPlaybackRangeAsync(AudioDescriptor audio, long first, long last, long length, CancellationToken token,
         PlaybackRepresentation? representation = null)
     {
+        token.ThrowIfCancellationRequested();
+        var bytes = new byte[checked((int)(last - first + 1))];
+        await ReadPlaybackRangeIntoAsync(audio, first, length, bytes, token, representation).ConfigureAwait(false);
+        return bytes;
+    }
+
+    internal async Task ReadPlaybackRangeIntoAsync(AudioDescriptor audio, long first, long length, Memory<byte> bytes,
+        CancellationToken token, PlaybackRepresentation? representation)
+    {
+        var last = checked(first + bytes.Length - 1);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(_rangeTimeout * 2);
         for (var attempt = 0; ; attempt++)
@@ -201,7 +218,10 @@ internal sealed partial class AudioBuffer
             timeout.CancelAfter(_rangeTimeout);
             try
             {
-                return await ReadRangeAttemptAsync(audio, first, last, length, representation, timeout.Token).ConfigureAwait(false);
+                // Every attempt starts with the full interval. A failed or
+                // partial response is never published to the playback file.
+                await ReadRangeAttemptAsync(audio, first, last, length, bytes, representation, timeout.Token).ConfigureAwait(false);
+                return;
             }
             catch (RangeUnavailableException error)
             {
@@ -218,11 +238,10 @@ internal sealed partial class AudioBuffer
         }
     }
 
-    private async Task<byte[]> ReadRangeAttemptAsync(AudioDescriptor audio, long first, long last, long length,
+    private async Task ReadRangeAttemptAsync(AudioDescriptor audio, long first, long last, long length, Memory<byte> bytes,
         PlaybackRepresentation? representation, CancellationToken token)
     {
         const int maximumParts = 4;
-        var bytes = new byte[checked((int)(last - first + 1))];
         var remaining = new Stack<(long First, long Last)>();
         remaining.Push((first, last));
         for (var part = 0; remaining.TryPop(out var requested); part++)
@@ -242,13 +261,12 @@ internal sealed partial class AudioBuffer
             representation?.Verify(response.Headers);
             if (representation?.EntityTag is null && (from != requested.First || to != requested.Last))
                 throw new MusicException("Аудиосервер вернул неполный диапазон без сильного ETag.");
-            var destination = bytes.AsMemory(checked((int)(from - first)), checked((int)(to - from + 1)));
+            var destination = bytes.Slice(checked((int)(from - first)), checked((int)(to - from + 1)));
             await ReadRangeIntoAsync(response, audio, from, destination, token).ConfigureAwait(false);
             representation?.RememberVerifiedRoute(rangeResponse.Route);
             if (to < requested.Last) remaining.Push((to + 1, requested.Last));
             if (from > requested.First) remaining.Push((requested.First, from - 1));
         }
-        return bytes;
     }
 
     private static void CheckRangeAvailability(HttpResponseMessage response, bool lateRange = false)
@@ -491,13 +509,6 @@ internal sealed partial class AudioBuffer
         if (!headers.NonValidated.TryGetValues("Content-Range", out var entries) || entries.Count != 1) return null;
         var range = headers.ContentRange;
         return string.Equals(range?.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ? range : null;
-    }
-
-    private static async Task<byte[]> ReadRangeBodyAsync(HttpResponseMessage response, AudioDescriptor audio, long offset, int count, CancellationToken token)
-    {
-        var bytes = new byte[count];
-        await ReadRangeIntoAsync(response, audio, offset, bytes, token).ConfigureAwait(false);
-        return bytes;
     }
 
     private static async Task ReadRangeIntoAsync(HttpResponseMessage response, AudioDescriptor audio, long offset, Memory<byte> bytes, CancellationToken token)

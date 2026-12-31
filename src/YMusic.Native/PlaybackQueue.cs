@@ -6,7 +6,14 @@ internal enum RepeatMode { Off, All, One }
 // change TrackRow.IsPlaying, persist data, or send listening/feedback requests.
 internal sealed partial class PlaybackQueue
 {
-    private sealed record Entry(long Token, TrackRow Track);
+    // Each occurrence has its own identity, even for the same TrackRow. Its
+    // position changes only when Touch publishes a new ordered Items snapshot.
+    private sealed class Entry(long token, TrackRow track)
+    {
+        public long Token { get; } = token;
+        public TrackRow Track { get; } = track;
+        public int Index { get; set; }
+    }
     private readonly Random _random;
     private readonly List<Entry> _entries = [];
     private readonly List<Entry> _past = [];
@@ -18,7 +25,7 @@ internal sealed partial class PlaybackQueue
     private readonly HashSet<long> _presentTokens = [];
     private const int NavigationHistoryLimit = 1000;
     private IReadOnlyList<TrackRow> _items = Array.AsReadOnly(Array.Empty<TrackRow>());
-    private IReadOnlyList<TrackRow> _history = Array.AsReadOnly(Array.Empty<TrackRow>());
+    private IReadOnlyList<TrackRow>? _history;
     private Entry? _current;
     private long _nextToken;
     private bool _shuffle;
@@ -29,10 +36,10 @@ internal sealed partial class PlaybackQueue
     public IReadOnlyList<TrackRow> Items => _items;
     // Up to 1000 prior navigation steps, oldest first, excluding Current. Previous/
     // Next can replay that path; this is not the service's persistent listening history.
-    public IReadOnlyList<TrackRow> History => _history;
+    public IReadOnlyList<TrackRow> History => _history ??= Array.AsReadOnly(_past.Select(e => e.Track).ToArray());
     public TrackRow? Current => _current?.Track;
     public long? CurrentOccurrenceToken => _current?.Token;
-    public int CurrentIndex => _current is null ? -1 : _entries.IndexOf(_current);
+    public int CurrentIndex => _current?.Index ?? -1;
     public long Version { get; private set; }
     internal long ItemsVersion { get; private set; }
     // A queue replacement starts a new source; edits keep the existing source.
@@ -137,8 +144,7 @@ internal sealed partial class PlaybackQueue
     internal int[]? CapturePlayNextIndices()
     {
         if (_playNext.Count == 0) return null;
-        var indices = _entries.Select((entry, index) => (entry.Token, index)).ToDictionary(item => item.Token, item => item.index);
-        return _playNext.Select(entry => indices[entry.Token]).ToArray();
+        return _playNext.Select(entry => entry.Index).ToArray();
     }
 
     public bool Select(TrackRow track)
@@ -480,10 +486,18 @@ internal sealed partial class PlaybackQueue
         _reservedShuffleCycle = null;
         if (itemsChanged)
         {
-            _items = Array.AsReadOnly(_entries.Select(e => e.Track).ToArray());
+            var rows = new TrackRow[_entries.Count];
+            for (var i = 0; i < rows.Length; i++)
+            {
+                var entry = _entries[i];
+                entry.Index = i;
+                rows[i] = entry.Track;
+            }
+            _items = Array.AsReadOnly(rows);
             ItemsVersion++;
         }
-        _history = Array.AsReadOnly(_past.Select(e => e.Track).ToArray());
+        // Only the history view needs a stable copy of the navigation stack.
+        _history = null;
         Version++;
     }
 }

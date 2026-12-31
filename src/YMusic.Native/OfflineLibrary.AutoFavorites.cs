@@ -31,7 +31,7 @@ internal sealed partial class OfflineLibrary
             if (_index is null)
             {
                 _index = index;
-                try { _playlists = library.ReadIndexSnapshot(library._playlistIndexPath).Stamp.Hash; }
+                try { _playlists = library.ReadIndexSnapshot(library._playlistIndexPath, stampOnly: true).Stamp.Hash; }
                 catch (Exception error) when (IsStorageError(error)) { _invalid = true; }
             }
             if (_index != index || _playlists is null) _invalid = true;
@@ -48,7 +48,7 @@ internal sealed partial class OfflineLibrary
                 if (!parents.Complete) return false;
                 using var index = OpenIndex(library._indexPath);
                 using var playlists = OpenIndex(library._playlistIndexPath);
-                if (_index != ReadIndexSnapshot(index).Stamp.Hash || _playlists != ReadIndexSnapshot(playlists).Stamp.Hash)
+                if (_index != ReadIndexSnapshot(index, stampOnly: true).Stamp.Hash || _playlists != ReadIndexSnapshot(playlists, stampOnly: true).Stamp.Hash)
                     return false;
                 foreach (var (path, revision) in _files)
                 {

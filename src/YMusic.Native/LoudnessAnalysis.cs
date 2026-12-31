@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Net;
 using System.Net.Http;
@@ -477,7 +479,7 @@ internal static class LoudnessAnalysis
             Check(Method<GetGuid>(actual, 10)(actual, Subtype, out var subtype));
             if (subtype != Float || GetUInt(actual, Channels) != channels || GetUInt(actual, SampleRate) != Rate
                 || GetUInt(actual, Bits) != 32 || GetUInt(actual, Alignment) != channels * 4) return null;
-            var meter = new Meter((int)channels);
+            using var meter = new Meter((int)channels);
             var read = Method<ReadSample>(reader, 9);
             // Bounded working storage: 64 KiB copy buffer, 400 ms energy ring,
             // and at most 17,997 scalar block energies for a 30-minute track.
@@ -539,35 +541,93 @@ internal static class LoudnessAnalysis
         return meter.AtFrameBoundary;
     }
 
-    private sealed class Meter(int channels)
+    private sealed class Meter(int channels) : IDisposable
     {
         private const int Block = Rate * 4 / 10, Step = Rate / 10;
-        private readonly double[] _ring = new double[Block];
-        private readonly List<double> _blocks = new(18000);
-        private readonly Filter[] _shelf = Enumerable.Range(0, channels).Select(_ => new Filter(1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, .73248077421585)).ToArray();
-        private readonly Filter[] _highpass = Enumerable.Range(0, channels).Select(_ => new Filter(1, -2, 1, -1.99004745483398, .99007225036621)).ToArray();
+        private double[] _ring = ArrayPool<double>.Shared.Rent(Block);
+        // Grow to the 30-minute limit only for long recordings.
+        private readonly List<double> _blocks = new(2250);
+        private readonly Filter[] _shelf = new Filter[channels], _highpass = new Filter[channels];
         private long _frames;
-        private int _channel;
-        private double _frameEnergy, _sum, _peak;
-        public bool AtFrameBoundary => _channel == 0;
+        private int _cursor, _untilBlock = Block;
+        private double _leftEnergy, _sum, _peak;
+        public bool AtFrameBoundary { get; private set; } = true;
+
+        public void Dispose()
+        {
+            if (_ring.Length == 0) return;
+            ArrayPool<double>.Shared.Return(_ring, clearArray: true);
+            _ring = [];
+        }
 
         public bool Add(float[] samples, int count)
         {
-            for (var i = 0; i < count; i++)
+            if ((uint)count > samples.Length || count > (MaximumFrames - _frames) * channels - (AtFrameBoundary ? 0 : 1)) return false;
+            // Keep filter state local to a decoder buffer. Persist it once
+            // rather than indexing and updating the arrays for every sample.
+            var shelfLeft = _shelf[0]; var highLeft = _highpass[0];
+            if (channels == 1)
             {
-                var value = (double)samples[i];
-                if (!double.IsFinite(value) || Math.Abs(value) > 32 || _frames >= MaximumFrames) return false;
-                _peak = Math.Max(_peak, Math.Abs(value));
-                var weighted = _highpass[_channel].Process(_shelf[_channel].Process(value));
-                _frameEnergy += weighted * weighted;
-                if (++_channel != channels) continue;
-                _channel = 0;
-                var index = (int)(_frames % Block);
-                _sum += _frameEnergy - _ring[index]; _ring[index] = _frameEnergy; _frameEnergy = 0;
-                _frames++;
-                if (_frames >= Block && (_frames - Block) % Step == 0) _blocks.Add(Math.Max(0, _sum / Block));
+                for (var i = 0; i < count; i++)
+                {
+                    if (!Measure(samples[i], ref shelfLeft, ref highLeft, out var mono)) return false;
+                    AddFrame(mono);
+                }
+                _shelf[0] = shelfLeft; _highpass[0] = highLeft;
+                return true;
             }
+            var shelfRight = _shelf[1]; var highRight = _highpass[1];
+            // A Media Foundation sample can span several buffers, including
+            // a split stereo pair. Keep the two filter histories independent.
+            var offset = 0;
+            if (!AtFrameBoundary && count != 0)
+            {
+                if (!Measure(samples[offset++], ref shelfRight, ref highRight, out var right)) return false;
+                AddFrame(_leftEnergy + right);
+                AtFrameBoundary = true;
+            }
+            for (; offset + 1 < count; offset += 2)
+            {
+                if (!Measure(samples[offset], ref shelfLeft, ref highLeft, out var left)
+                    || !Measure(samples[offset + 1], ref shelfRight, ref highRight, out var right)) return false;
+                AddFrame(left + right);
+            }
+            if (offset < count)
+            {
+                if (!Measure(samples[offset], ref shelfLeft, ref highLeft, out _leftEnergy)) return false;
+                AtFrameBoundary = false;
+            }
+            _shelf[0] = shelfLeft; _highpass[0] = highLeft;
+            _shelf[1] = shelfRight; _highpass[1] = highRight;
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool Measure(double value, ref Filter shelfFilter, ref Filter highFilter, out double energy)
+        {
+            var amplitude = Math.Abs(value);
+            if (!(amplitude <= 32)) { energy = 0; return false; } // Includes infinity and NaN.
+            if (amplitude > _peak) _peak = amplitude;
+            var shelf = shelfFilter.Process(value, 1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, .73248077421585);
+            var weighted = highFilter.Process(shelf, 1, -2, 1, -1.99004745483398, .99007225036621);
+            energy = weighted * weighted;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AddFrame(double energy)
+        {
+            // Until the first wrap there is no previous frame to subtract.
+            // Never read an unwritten cell from a recycled buffer.
+            _sum += energy - (_frames < Block ? 0 : _ring[_cursor]);
+            _ring[_cursor] = energy;
+            if (++_cursor == Block) _cursor = 0;
+            _frames++;
+            if (--_untilBlock == 0)
+            {
+                _blocks.Add(Math.Max(0, _sum / Block));
+                _untilBlock = Step;
+            }
         }
 
         public LoudnessResult? Result()
@@ -589,10 +649,11 @@ internal static class LoudnessAnalysis
         }
     }
 
-    private sealed class Filter(double b0, double b1, double b2, double a1, double a2)
+    private struct Filter
     {
         private double _x1, _x2, _y1, _y2;
-        public double Process(double value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public double Process(double value, double b0, double b1, double b2, double a1, double a2)
         {
             // With a silent input the feedback can otherwise stay subnormal
             // indefinitely and stall the next track behind the analysis gate.

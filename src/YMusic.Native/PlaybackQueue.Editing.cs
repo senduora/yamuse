@@ -3,7 +3,8 @@ namespace YMusic.Native;
 internal sealed partial class PlaybackQueue
 {
     private sealed record RemovedOccurrence(Entry Entry, int Index, bool Visited);
-    private sealed record RemovalEdit(Entry[] OriginalOrder, RemovedOccurrence[] Removed, Entry[] PlayNext, long ShuffleCycle)
+    private sealed record RemovalEdit(Entry[] OriginalOrder, RemovedOccurrence[] Removed, Entry[] PlayNext,
+        long ShuffleCycle, long OriginalItemsVersion)
     {
         internal Dictionary<long, string>? Artwork { get; set; }
     }
@@ -57,14 +58,25 @@ internal sealed partial class PlaybackQueue
         if (selected.Length == 0) return Current;
         var original = _entries.ToArray();
         var removed = selected.Select(i => new RemovedOccurrence(original[i], i, _cycleVisited.Contains(original[i].Token))).ToArray();
-        var edit = new RemovalEdit(original, removed, _playNext.ToArray(), _shuffleCycle);
+        var edit = new RemovalEdit(original, removed, _playNext.ToArray(), _shuffleCycle, ItemsVersion);
         var currentIndex = CurrentIndex;
         var removingCurrent = selected.Contains(currentIndex);
-        foreach (var item in removed) { _entries.Remove(item.Entry); Forget(item.Entry); }
+        // Filter each list once, including all visits of a removed occurrence.
+        foreach (var item in removed)
+        {
+            _presentTokens.Remove(item.Entry.Token);
+            _cycleVisited.Remove(item.Entry.Token);
+        }
+        bool Removed(Entry entry) => !_presentTokens.Contains(entry.Token);
+        _entries.RemoveAll(Removed);
+        _past.RemoveAll(Removed);
+        _future.RemoveAll(Removed);
+        _shuffleBag.RemoveAll(Removed);
+        _playNext.RemoveAll(Removed);
         if (removingCurrent)
         {
             _current = null;
-            _reservedShuffleCycle?.RemoveAll(entry => !_presentTokens.Contains(entry.Token));
+            _reservedShuffleCycle?.RemoveAll(Removed);
             bool Eligible(Entry entry) => IsPlayable(entry) && (canReplace is null || canReplace(entry));
             _current = PopPlayable(_future, Eligible) ?? (_shuffle ? TakeShuffle(_repeat == RepeatMode.All, null, Eligible)
                 : original.Skip(currentIndex + 1).FirstOrDefault(Eligible)
@@ -84,11 +96,22 @@ internal sealed partial class PlaybackQueue
         var sameCycle = edit.ShuffleCycle == _shuffleCycle;
         var originalPriorities = sameCycle ? edit.PlayNext.ToHashSet() : [];
         var restoredPriorities = new HashSet<Entry>();
+        // Navigation can move the cursor without editing Items. In that case
+        // restore the order in one pass and leave the current occurrence alone.
+        var unchanged = ItemsVersion == edit.OriginalItemsVersion + 1;
+        if (unchanged)
+        {
+            _entries.Clear();
+            _entries.AddRange(edit.OriginalOrder);
+        }
         foreach (var item in edit.Removed.Reverse())
         {
             if (_presentTokens.Contains(item.Entry.Token)) continue;
-            var anchor = edit.OriginalOrder.Skip(item.Index + 1).FirstOrDefault(e => _presentTokens.Contains(e.Token));
-            _entries.Insert(anchor is null ? _entries.Count : _entries.IndexOf(anchor), item.Entry);
+            if (!unchanged)
+            {
+                var anchor = edit.OriginalOrder.Skip(item.Index + 1).FirstOrDefault(e => _presentTokens.Contains(e.Token));
+                _entries.Insert(anchor is null ? _entries.Count : _entries.IndexOf(anchor), item.Entry);
+            }
             _presentTokens.Add(item.Entry.Token);
             if (edit.Artwork?.GetValueOrDefault(item.Entry.Token) is { } artwork) item.Entry.Track.SetMissingArtwork(artwork);
             if (!_shuffle) continue;

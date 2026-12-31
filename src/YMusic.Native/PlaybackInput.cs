@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
@@ -57,7 +58,7 @@ internal sealed class ProgressiveAudio : IDisposable
     internal Task Completion { get; }
 
     internal ProgressiveAudio(AudioBuffer owner, AudioDescriptor audio, long length, BufferedAudioFile file,
-        byte[] firstChunk, AudioBuffer.PlaybackRepresentation representation, IProgress<AudioProgress>? progress, CancellationToken token)
+        ReadOnlySpan<byte> firstChunk, AudioBuffer.PlaybackRepresentation representation, IProgress<AudioProgress>? progress, CancellationToken token)
     {
         _owner = owner; _audio = audio; _length = length; _file = file; _representation = representation; _progress = progress;
         _listener = new(IPAddress.Loopback, 0);
@@ -115,19 +116,25 @@ internal sealed class ProgressiveAudio : IDisposable
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
         {
             timeout.CancelAfter(TimeSpan.FromMinutes(3));
+            const int headerLimit = 16 * 1024, blockSize = 64 * 1024;
+            var buffer = ArrayPool<byte>.Shared.Rent(blockSize);
             try
             {
                 var stream = client.GetStream();
-                var header = new byte[16 * 1024]; var count = 0;
-                while (count < header.Length)
+                var count = 0;
+                while (count < headerLimit)
                 {
-                    var read = await stream.ReadAsync(header.AsMemory(count, 1), timeout.Token).ConfigureAwait(false);
+                    var read = await stream.ReadAsync(buffer.AsMemory(count, headerLimit - count), timeout.Token).ConfigureAwait(false);
                     if (read == 0) return;
+                    // A delimiter may straddle two reads. This connection
+                    // serves one request only, so ignore any trailing bytes.
+                    var start = Math.Max(0, count - 3);
                     count += read;
-                    if (count >= 4 && header[count - 4] == 13 && header[count - 3] == 10 && header[count - 2] == 13 && header[count - 1] == 10) break;
+                    var end = buffer.AsSpan(start, count - start).IndexOf("\r\n\r\n"u8);
+                    if (end >= 0) { count = start + end + 4; break; }
                 }
-                if (count == header.Length) { await ErrorAsync(stream, 431, timeout.Token); return; }
-                var lines = Encoding.ASCII.GetString(header, 0, count).Split("\r\n");
+                if (count == headerLimit) { await ErrorAsync(stream, 431, timeout.Token); return; }
+                var lines = Encoding.ASCII.GetString(buffer, 0, count).Split("\r\n");
                 var request = lines[0].Split(' ');
                 if (request.Length != 3 || request[1] != _requestPath || request[2] is not ("HTTP/1.1" or "HTTP/1.0"))
                     { await ErrorAsync(stream, 404, timeout.Token); return; }
@@ -160,12 +167,11 @@ internal sealed class ProgressiveAudio : IDisposable
                 if (range is not null) response += $"Content-Range: bytes {first}-{last}/{_length}\r\n";
                 await stream.WriteAsync(Encoding.ASCII.GetBytes(response + "\r\n"), timeout.Token).ConfigureAwait(false);
                 if (request[0] == "HEAD") return;
-                var buffer = new byte[64 * 1024];
                 for (var position = first; position <= last;)
                 {
                     var chunk = (int)(position / ChunkBytes);
                     await EnsureChunkAsync(chunk, timeout.Token).ConfigureAwait(false);
-                    var available = (int)Math.Min(buffer.Length, Math.Min(last - position + 1, (chunk + 1L) * ChunkBytes - position));
+                    var available = (int)Math.Min(blockSize, Math.Min(last - position + 1, (chunk + 1L) * ChunkBytes - position));
                     await _fileGate.WaitAsync(timeout.Token).ConfigureAwait(false);
                     int read;
                     try { read = await RandomAccess.ReadAsync(_file.Stream.SafeFileHandle, buffer.AsMemory(0, available), position, timeout.Token).ConfigureAwait(false); }
@@ -176,7 +182,11 @@ internal sealed class ProgressiveAudio : IDisposable
                 }
             }
             catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or ObjectDisposedException or HttpRequestException or MusicException) { }
-            finally { _clients.Release(); }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                _clients.Release();
+            }
         }
     }
 
@@ -223,11 +233,18 @@ internal sealed class ProgressiveAudio : IDisposable
         try
         {
             var start = chunk * (long)ChunkBytes; var end = Math.Min(_length - 1, start + ChunkBytes - 1);
-            var bytes = await _owner.ReadPlaybackRangeAsync(_audio, start, end, _length, _lifetime.Token, _representation).ConfigureAwait(false);
-            await _fileGate.WaitAsync(_lifetime.Token).ConfigureAwait(false);
-            try { await RandomAccess.WriteAsync(_file.Stream.SafeFileHandle, bytes, start, _lifetime.Token).ConfigureAwait(false); }
-            finally { _fileGate.Release(); }
-            var downloaded = Interlocked.Add(ref _downloaded, bytes.Length);
+            var count = checked((int)(end - start + 1));
+            var buffer = ArrayPool<byte>.Shared.Rent(count);
+            try
+            {
+                var bytes = buffer.AsMemory(0, count);
+                await _owner.ReadPlaybackRangeIntoAsync(_audio, start, _length, bytes, _lifetime.Token, _representation).ConfigureAwait(false);
+                await _fileGate.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+                try { await RandomAccess.WriteAsync(_file.Stream.SafeFileHandle, bytes, start, _lifetime.Token).ConfigureAwait(false); }
+                finally { _fileGate.Release(); }
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+            var downloaded = Interlocked.Add(ref _downloaded, count);
             _progress?.Report(new(downloaded, _length));
         }
         finally { _fetchGate.Release(); }

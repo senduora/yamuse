@@ -60,7 +60,7 @@ internal static partial class Program
             const int rate = 48000;
             const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
             var type = typeof(LoudnessAnalysis).GetNestedType("Meter", System.Reflection.BindingFlags.NonPublic)!;
-            var meter = Activator.CreateInstance(type, 2)!;
+            using var meter = (IDisposable)Activator.CreateInstance(type, 2)!;
             var add = type.GetMethod("Add")!.CreateDelegate<Func<float[], int, bool>>(meter);
             var tone = new float[rate * 2];
             for (var i = 0; i < rate; i++)

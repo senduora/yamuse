@@ -17,6 +17,8 @@ public partial class MainWindow
     {
         InitializeDynamicAccent();
         InitializeAmbientBackdrops();
+        StateChanged += (_, _) => SyncTimelineVisibility();
+        SeekSlider.IsVisibleChanged += (_, _) => SyncTimelineVisibility();
         TracksList.Loaded += (_, _) => FitTrackColumns();
         TracksList.SizeChanged += (_, _) => FitTrackColumns();
         SeekSlider.ValueChanged += (_, args) =>
@@ -36,6 +38,13 @@ public partial class MainWindow
             UpdateSeekHover(args.GetPosition(SeekSlider).X)), true);
         SeekSlider.MouseLeave += (_, _) => SeekHoverOverlay.Visibility = Visibility.Collapsed;
         SeekSlider.IsEnabledChanged += (_, _) => { if (!SeekSlider.IsEnabled) SeekHoverOverlay.Visibility = Visibility.Collapsed; };
+    }
+
+    private void SyncTimelineVisibility()
+    {
+        if (_closed || _seekDragging || !_player.IsPlaying) return;
+        if (!SeekSlider.IsVisible || WindowState == WindowState.Minimized) PlaybackTimeline.Stop(SeekSlider);
+        else RefreshPlaybackDisplay();
     }
 
     private void UpdateSeekHover(double pointerX)

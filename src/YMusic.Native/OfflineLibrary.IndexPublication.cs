@@ -15,7 +15,7 @@ internal sealed partial class OfflineLibrary
     {
         var restoreArchive = (originalRevision.Attributes & FileAttributes.Archive) == 0;
         using var original = OpenIndex(path, deleteAccess: true, writeAttributes: preservePreviousRevision || restoreArchive) ?? throw IndexChanged();
-        CheckIndexStamp(ReadIndexSnapshot(original).Stamp, expected);
+        CheckIndexStamp(ReadIndexSnapshot(original, stampOnly: true).Stamp, expected);
         if (FileSecurityPreservation.GetRevision(original) != originalRevision) throw IndexChanged();
         var backup = path + ".previous-" + Guid.NewGuid().ToString("N");
         var identity = GetStorageFileIdentity(original);
@@ -185,7 +185,7 @@ internal sealed partial class OfflineLibrary
             if (GetStorageFileIdentity(handle) != identity) return false;
         }
         else if (requireIdentity) return false;
-        return RandomAccess.GetLength(handle) == copy.Length && ReadIndexSnapshot(handle).Stamp.Hash == copy.Hash;
+        return RandomAccess.GetLength(handle) == copy.Length && ReadIndexSnapshot(handle, stampOnly: true).Stamp.Hash == copy.Hash;
     }
 
     private static bool TryDiscardPublishedIndexCopy(SafeFileHandle handle)

@@ -37,6 +37,7 @@ internal sealed class MiniPlayerWindow : Window
     private string _title = "", _artist = "";
     private string? _trackKey;
     private bool _isPlaying;
+    private (bool HasTrack, bool Liked)? _likeState;
     private SliderGesture? _seekGesture, _volumeGesture;
 
     internal event Action<ShellAction>? Command;
@@ -271,9 +272,19 @@ internal sealed class MiniPlayerWindow : Window
         if (uri is not null && Artwork.GetPixelSize(CoverImage) != 256) Artwork.SetPixelSize(CoverImage, 256);
         Artwork.SetTrackSource(CoverImage, uri, trackChanged);
         if (uri is null) CoverImage.Source = _hasTrack ? cover : null;
-        LikeButton.IsEnabled = _hasTrack && canLike; LikeButton.Content = Glyph(isLiked && _hasTrack ? "\uEB52" : "\uEB51", 19);
-        if (isLiked && _hasTrack) LikeButton.SetResourceReference(ForegroundProperty, "AccentTextBrush"); else LikeButton.Foreground = Foreground;
-        LikeButton.ToolTip = isLiked ? "Убрать из Мне нравится" : "Добавить в Мне нравится"; AutomationProperties.SetName(LikeButton, LikeButton.ToolTip.ToString());
+        LikeButton.IsEnabled = _hasTrack && canLike;
+        // Most updates only advance the playhead. Keep the existing visual,
+        // dynamic accent brush and accessible name between like changes.
+        if (_likeState != (_hasTrack, isLiked))
+        {
+            _likeState = (_hasTrack, isLiked);
+            var active = isLiked && _hasTrack;
+            ((TextBlock)LikeButton.Content).Text = active ? "\uEB52" : "\uEB51";
+            if (active) LikeButton.SetResourceReference(ForegroundProperty, "AccentTextBrush"); else LikeButton.Foreground = Foreground;
+            var label = isLiked ? "Убрать из Мне нравится" : "Добавить в Мне нравится";
+            LikeButton.ToolTip = label;
+            AutomationProperties.SetName(LikeButton, label);
+        }
         _syncingVolume = true;
         try { if (_volumeGesture?.IsActive != true) VolumeSlider.Value = double.IsFinite(volumePercent) ? Math.Clamp(volumePercent, 0, 100) : 0; }
         finally { _syncingVolume = false; }

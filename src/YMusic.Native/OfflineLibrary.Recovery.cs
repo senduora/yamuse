@@ -131,8 +131,8 @@ internal sealed partial class OfflineLibrary
     {
         void VerifyIndexes()
         {
-            CheckIndexStamp(ReadIndexSnapshot(_indexPath).Stamp, library.Stamp);
-            CheckIndexStamp(ReadIndexSnapshot(_playlistIndexPath).Stamp, playlists.Stamp);
+            CheckIndexStamp(ReadIndexSnapshot(_indexPath, stampOnly: true).Stamp, library.Stamp);
+            CheckIndexStamp(ReadIndexSnapshot(_playlistIndexPath, stampOnly: true).Stamp, playlists.Stamp);
         }
         VerifyIndexes();
         var tracked = remaining.ToHashSet(ReferenceEqualityComparer.Instance);
@@ -230,7 +230,7 @@ internal sealed partial class OfflineLibrary
         ValidateSaveJournal(data);
         return PublishJournal(SaveRecoveryPath, data, MaximumSaveRecoveryBytes, () =>
         {
-            CheckIndexStamp(ReadIndexSnapshot(_indexPath).Stamp, expected);
+            CheckIndexStamp(ReadIndexSnapshot(_indexPath, stampOnly: true).Stamp, expected);
         });
     }
 
@@ -285,7 +285,7 @@ internal sealed partial class OfflineLibrary
         using var appearedIndex = openedIndex is null ? OpenIndex(_indexPath) ?? throw IndexChanged() : null;
         var currentIndex = openedIndex ?? appearedIndex!;
         var latest = LoadLibrary(force: true, recovering: true);
-        CheckIndexStamp(ReadIndexSnapshot(currentIndex).Stamp, latest.Stamp);
+        CheckIndexStamp(ReadIndexSnapshot(currentIndex, stampOnly: true).Stamp, latest.Stamp);
         var references = latest.Items.Where(item => item.FileName.Equals(name, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (references.Length == 0 && !FileSecurityPreservation.HasNamedStreamsOrExtendedAttributes(audio)) UninstallPathGuard.DeleteByHandle(audio);
         return references;
@@ -493,7 +493,7 @@ internal sealed partial class OfflineLibrary
         using (var handle = OpenIndex(_playlistIndexPath))
         {
             if (handle is null || RandomAccess.GetLength(handle) != clearedLength) return;
-            current = ReadIndexSnapshot(handle).Stamp;
+            current = ReadIndexSnapshot(handle, stampOnly: true).Stamp;
             if (current.Hash != journal.Data.CommittedPlaylistHash) return;
         }
         // Legacy receipts only describe planned bytes. An independent empty
@@ -812,12 +812,12 @@ internal sealed partial class OfflineLibrary
         }
         else UninstallPathGuard.DeleteByHandle(handle);
     }
-    private static bool IsHash(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static bool IsHash(string? value) => value is { Length: 64 } && !value.AsSpan().ContainsAnyExcept(HexDigits);
     private static bool HashOrNull(string? value) => value is null || IsHash(value);
     private static bool GeneratedName(string name, string prefix, string suffix)
         => name.StartsWith(prefix, StringComparison.Ordinal) && name.EndsWith(suffix, StringComparison.Ordinal)
             && name.Length == prefix.Length + 32 + suffix.Length && Guid.TryParseExact(name.AsSpan(prefix.Length, 32), "N", out _);
-    private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+    private static string Digest(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     private static string? Fingerprint(string path)
     {

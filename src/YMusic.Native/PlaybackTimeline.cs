@@ -23,7 +23,10 @@ internal static class PlaybackTimeline
         // animation can discard it and reveal the previous track's local value.
         // Timelines have no Value binding, so retain the actual sample as base.
         slider.Value = position;
-        if (!playing || duration <= 0 || !slider.IsVisible) return;
+        // A minimized WPF window can still report all its children as visible.
+        // Keep the real sample but do not start a hidden per-frame animation.
+        if (!playing || duration <= 0 || !slider.IsVisible
+            || System.Windows.Window.GetWindow(slider)?.WindowState == System.Windows.WindowState.Minimized) return;
         // Small native clock quantization is absorbed without a backward twitch.
         // Discontinuous samples (track changes and seeks) snap to the true sample.
         var from = Math.Abs(previous - position) <= .22 ? Math.Max(previous, position) : position;

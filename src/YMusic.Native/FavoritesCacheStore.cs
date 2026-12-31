@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32.SafeHandles;
+using static YMusic.Native.StoredTrackMetadata;
 
 namespace YMusic.Native;
 
@@ -131,8 +132,8 @@ internal sealed class FavoritesCacheStore
             if (old.Id != row.Id || old.RequestId != row.RequestId || old.Title != row.Title || old.Artist != row.Artist
                 || old.Album != row.Album || old.AlbumId != row.AlbumId || old.DurationMs != row.DurationMs
                 || old.Available != row.Available || old.MissingMetadata != !row.HasTrackMetadata
-                || old.PrimaryArtistName != row.PrimaryArtistNameToPersist || !old.Artists.SequenceEqual(row.Artists)
-                || old.CoverUri != row.CoverUri && old.CoverUri != ArtworkUri.Metadata(row.CoverUri)) return false;
+                || old.PrimaryArtistName != row.PrimaryArtistNameToPersist || !SameArtists(old.Artists, row.Artists)
+                || old.CoverUri != row.CoverUri && old.CoverUri != CheckedCover(row.CoverUri)) return false;
         }
         return true;
     }
@@ -165,9 +166,9 @@ internal sealed class FavoritesCacheStore
                 lock (state)
                     if (revision != Volatile.Read(ref state.Revision) || StillPublished(path, known)) return;
             }
-            using var serialized = new BoundedJsonStream();
-            JsonSerializer.Serialize(serialized, frozen, Json);
-            var bytes = serialized.ToArray();
+            using var serialized = new PooledJsonBuffer(MaximumBytes, known?.Length ?? 0);
+            serialized.Write(frozen, Json);
+            var bytes = serialized.Written.Span;
             lock (state)
             {
                 if (revision != Volatile.Read(ref state.Revision)) return;
@@ -181,9 +182,15 @@ internal sealed class FavoritesCacheStore
     {
         ArgumentNullException.ThrowIfNull(rows);
         if (rows.Count > MaximumTracks) throw new JsonException("Коллекция слишком велика для кэша.");
-        var tracks = rows.Select(row => new FavoritesTrackMetadata(row.Id, row.RequestId, row.Title, row.Artist,
-            row.Album, row.DurationMs, row.Available, CopyArtists(row.Artists), row.AlbumId, ArtworkUri.Metadata(row.CoverUri),
-            MissingMetadata: !row.HasTrackMetadata, PrimaryArtistName: row.PrimaryArtistNameToPersist)).ToArray();
+        var covers = new CoverLookup();
+        var tracks = new FavoritesTrackMetadata[rows.Count];
+        for (var i = 0; i < tracks.Length; i++)
+        {
+            var row = rows[i];
+            tracks[i] = new(row.Id, row.RequestId, row.Title, row.Artist, row.Album, row.DurationMs,
+                row.Available, CopyArtists(row.Artists), row.AlbumId, covers.Resolve(row.CoverUri),
+                MissingMetadata: !row.HasTrackMetadata, PrimaryArtistName: row.PrimaryArtistNameToPersist);
+        }
         var snapshot = new FavoritesCacheSnapshot(CurrentVersion, AccountHash(accountUid), savedUtc.ToUniversalTime(), Array.AsReadOnly(tracks));
         Validate(snapshot);
         return snapshot;
@@ -214,7 +221,7 @@ internal sealed class FavoritesCacheStore
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(uid)));
     }
 
-    private bool WriteAtomic(string path, byte[] bytes, StoreState state, long revision)
+    private bool WriteAtomic(string path, ReadOnlySpan<byte> bytes, StoreState state, long revision)
     {
         _ = UninstallPathGuard.Canonical(path);
         using var location = SafeDirectoryScope.Acquire(_directory, create: true)!;
@@ -245,51 +252,37 @@ internal sealed class FavoritesCacheStore
     private static FavoritesCacheSnapshot Copy(FavoritesCacheSnapshot snapshot) => snapshot with
     { Tracks = Array.AsReadOnly(snapshot.Tracks.Select(track => track with { Artists = CopyArtists(track.Artists) }).ToArray()) };
 
-    private static IReadOnlyList<ArtistReference> CopyArtists(IReadOnlyList<ArtistReference> artists)
-    {
-        if (artists is null || artists.Count > 100 || artists.Any(artist => artist is null)) throw new JsonException();
-        return Array.AsReadOnly(artists.Select(artist => new ArtistReference(artist.Id, artist.Name)).ToArray());
-    }
-
     private static void Validate(FavoritesCacheSnapshot snapshot)
     {
         if (snapshot.Version != CurrentVersion || snapshot.AccountHash is not { Length: 64 }
             || snapshot.AccountHash.Any(c => c is not (>= '0' and <= '9') and not (>= 'a' and <= 'f'))
             || snapshot.SavedUtc == default || snapshot.SavedUtc.Offset != TimeSpan.Zero
             || snapshot.Tracks is null || snapshot.Tracks.Count > MaximumTracks) throw new JsonException();
+        var covers = new CoverLookup();
         foreach (var track in snapshot.Tracks)
         {
-            if (track is null || !ValidId(track.Id) || !ValidRequestId(track.RequestId, track.Id)
+            if (track is null || !ValidId(track.Id) || !PlaybackStateStore.ValidRequestId(track.RequestId, track.Id)
                 || track.AlbumId is not null && !ValidId(track.AlbumId)
                 || !ValidText(track.Title) || !ValidText(track.Artist) || !ValidText(track.Album)
                 || !TrackRow.ValidPrimaryArtistName(track.PrimaryArtistName)
                 || track.DurationMs < 0 || track.DurationMs > PlaybackStateStore.MaximumDurationMs
                 || track.Available && track.MissingMetadata
                 || track.Artists is null || track.Artists.Count > 100
-                || track.CoverUri is not null && track.CoverUri != ArtworkUri.Metadata(track.CoverUri)) throw new JsonException();
-            foreach (var artist in track.Artists)
+                || track.CoverUri is not null && track.CoverUri != covers.Resolve(track.CoverUri)) throw new JsonException();
+            for (var i = 0; i < track.Artists.Count; i++)
+            {
+                var artist = track.Artists[i];
                 if (artist is null || !ValidId(artist.Id) || !ValidText(artist.Name)) throw new JsonException();
+            }
         }
     }
 
     private static bool ValidAccountUid(string? uid) => !string.IsNullOrWhiteSpace(uid) && uid.Length <= 512 && !uid.Any(char.IsControl);
-    private static bool ValidId(string? value) => value is { Length: > 0 and <= 512 }
-        && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
-    private static bool ValidRequestId(string? value, string id) => value == id || value is { Length: <= 1025 }
-        && value.StartsWith(id + ":", StringComparison.Ordinal) && ValidId(value[(id.Length + 1)..]);
-    private static bool ValidText(string? value) => value is { Length: <= 4096 } && !value.Any(char.IsControl);
 
     private sealed class StoreState
     {
         internal readonly object RenameGate = new();
         internal long Revision;
-    }
-    private sealed class BoundedJsonStream : MemoryStream
-    {
-        public override void Write(byte[] buffer, int offset, int count) { Bound(count); base.Write(buffer, offset, count); }
-        public override void Write(ReadOnlySpan<byte> buffer) { Bound(buffer.Length); base.Write(buffer); }
-        public override void WriteByte(byte value) { Bound(1); base.WriteByte(value); }
-        private void Bound(int count) { if (Length + count > MaximumBytes) throw new JsonException("Коллекция слишком велика для кэша."); }
     }
 
     // Keep every ancestor open without FILE_SHARE_DELETE until IO completes.

@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.IO;
+using System.IO.Enumeration;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -462,9 +464,7 @@ internal sealed class ArtworkCache : IDisposable
                 && !mediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Unsupported artwork format.");
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var bytes = await ReadBoundedAsync(stream, cancellationToken).ConfigureAwait(false);
-            if (length is { } expected && bytes.Length != expected) throw new InvalidDataException("Artwork is incomplete.");
-            return bytes;
+            return await ReadBoundedAsync(stream, length, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -498,12 +498,14 @@ internal sealed class ArtworkCache : IDisposable
             var recovery = new GuardedStoreRecovery(path, GuardedStoreKind.Artwork);
             using var handle = OpenDiskRead(path, recovery, out var canTouch);
             if (handle is null) return default;
-            using var file = new FileStream(handle, FileAccess.Read, 16 * 1024, isAsync: false);
-            // Verifying a pending replacement can advance the synchronous handle.
-            if (file.Position != 0) file.Position = 0;
-            if (file.Length is <= 0 or > MaximumResponseBytes) return default;
+            var length = RandomAccess.GetLength(handle);
+            if (length is <= 0 or > MaximumResponseBytes) return default;
             if (DiskReadOpenedForChecks is { } opened) await opened().ConfigureAwait(false);
-            var bytes = await ReadBoundedAsync(file, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Already on the cache worker. Read at offset zero on the same
+            // protected handle without an additional buffered FileStream.
+            var bytes = GuardedStoreFile.ReadFromHandle(handle, MaximumResponseBytes);
+            if (bytes is null || bytes.Length != length || RandomAccess.GetLength(handle) != length) return default;
             cancellationToken.ThrowIfCancellationRequested();
             var bitmap = Decode(bytes, decodeSize);
             cancellationToken.ThrowIfCancellationRequested();
@@ -552,17 +554,31 @@ internal sealed class ArtworkCache : IDisposable
         return GuardedStoreFile.OpenForRead(path, kind: GuardedStoreKind.Artwork);
     }
 
-    private static async Task<byte[]> ReadBoundedAsync(Stream stream, CancellationToken cancellationToken)
+    private static async Task<byte[]> ReadBoundedAsync(Stream stream, long? length, CancellationToken cancellationToken)
     {
-        using var result = new MemoryStream();
-        var buffer = new byte[16 * 1024];
-        while (true)
+        if (length.HasValue)
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
-            if (read == 0) return result.ToArray();
-            if (result.Length + read > MaximumResponseBytes) throw new InvalidDataException("Artwork is too large.");
-            result.Write(buffer, 0, read);
+            if (length is <= 0 or > MaximumResponseBytes) throw new InvalidDataException("Invalid artwork size.");
+            var bytes = new byte[(int)length.Value];
+            try { await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false); }
+            catch (EndOfStreamException error) { throw new InvalidDataException("Artwork is incomplete.", error); }
+            if (await stream.ReadAsync(new byte[1], cancellationToken).ConfigureAwait(false) != 0)
+                throw new InvalidDataException("Artwork exceeds its declared size.");
+            return bytes;
         }
+        using var result = new MemoryStream();
+        var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
+        try
+        {
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (read == 0) return result.ToArray();
+                if (result.Length + read > MaximumResponseBytes) throw new InvalidDataException("Artwork is too large.");
+                result.Write(buffer, 0, read);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     internal static BitmapSource Decode(byte[] bytes, int maximumSize = 256)
@@ -695,25 +711,74 @@ internal sealed class ArtworkCache : IDisposable
             clearing.SetResult();
         }
     }
+    private readonly record struct CacheFile(string Name, long Length, DateTime Written);
+
+    private static bool PruneCandidate(ref FileSystemEntry entry)
+    {
+        if (entry.IsDirectory) return false;
+        var name = entry.FileName;
+        if (name.Length == 68 && name.EndsWith(".img", StringComparison.Ordinal))
+            return (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) == 0
+                && entry.Length is > 0 and <= MaximumResponseBytes
+                && name[..64].IndexOfAnyExcept("0123456789abcdef") < 0;
+        return name.Length == 101 && name[64] == '.' && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+            && name[..64].IndexOfAnyExcept("0123456789abcdef") < 0 && Guid.TryParseExact(name.Slice(65, 32), "N", out _)
+            && entry.LastWriteTimeUtc.UtcDateTime < DateTime.UtcNow.AddDays(-1);
+    }
+
     private void PruneDisk(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var files = new DirectoryInfo(_directory).EnumerateFiles("*.img")
-                .Where(f => SafeCacheName(f.Name, ".img")
-                    && (f.Attributes & (FileAttributes.ReparsePoint | FileAttributes.ReadOnly)) == 0
-                    && f.Length is > 0 and <= MaximumResponseBytes)
-                .OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
+            // The usual write either fits or displaces just the oldest item.
+            // Count all valid entries, materializing names only for new minima
+            // and expired stages. A tie evicts the last item in enumeration order.
+            var count = 0;
             long total = 0;
-            var retained = 0;
-            while (retained < files.Length && retained < DiskEntryLimit)
+            CacheFile? oldest = null;
+            bool Scan(ref FileSystemEntry entry)
             {
-                total += files[retained].Length;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!PruneCandidate(ref entry)) return false;
+                if (entry.FileName.Length == 101) return true;
+                count++;
+                total += entry.Length;
+                return oldest is null || entry.LastWriteTimeUtc.UtcDateTime <= oldest.Value.Written;
+            }
+            var candidates = new FileSystemEnumerable<CacheFile>(_directory,
+                static (ref FileSystemEntry entry) => new(entry.FileName.ToString(), entry.Length, entry.LastWriteTimeUtc.UtcDateTime),
+                new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 64 * 1024 })
+                { ShouldIncludePredicate = Scan };
+            foreach (var entry in candidates)
+            {
+                if (entry.Name.Length == 101) { DeleteCacheEntry(Path.Combine(_directory, entry.Name)); continue; }
+                oldest = entry;
+            }
+            if (count <= DiskEntryLimit && total <= DiskByteLimit) { _pruneOffset = 0; return; }
+            if (count <= DiskEntryLimit + 1 && oldest is { } first && total - first.Length <= DiskByteLimit)
+            {
+                _pruneOffset = 0;
+                TryPruneImage(first.Name, cancellationToken);
+                return;
+            }
+            // Larger overflows need a complete ordering for fair rotation
+            // around locked, unrelated or otherwise preserved entries.
+            candidates.ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return entry.FileName.Length == 68 && PruneCandidate(ref entry);
+            };
+            var ordered = candidates.OrderByDescending(f => f.Written).ToArray();
+            total = 0;
+            var retained = 0;
+            while (retained < ordered.Length && retained < DiskEntryLimit)
+            {
+                total += ordered[retained].Length;
                 if (total > DiskByteLimit) break;
                 retained++;
             }
-            var overflow = files.Length - retained;
+            var overflow = ordered.Length - retained;
             var attempts = Math.Min(overflow, PruneAttemptsPerWrite);
             var start = overflow == 0 ? 0 : _pruneOffset % overflow;
             // Start at the oldest overflow entries, rotating past preserved
@@ -721,30 +786,29 @@ internal sealed class ArtworkCache : IDisposable
             _pruneOffset = overflow == 0 ? 0 : (start + attempts) % overflow;
             for (var index = 0; index < attempts; index++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var file = files[files.Length - 1 - (start + index) % overflow];
-                try
-                {
-                    using var writer = GuardedStoreFile.HoldWriteGate(file.FullName);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    // A later read may restore the parked image if the primary
-                    // disappears. Leave both versions for normal recovery.
-                    var recovery = new GuardedStoreRecovery(file.FullName, GuardedStoreKind.Artwork);
-                    if (!recovery.Pending)
-                    {
-                        using var handle = UninstallPathGuard.OpenOwnedFile(file.FullName, read: true);
-                        DeleteVerifiedImage(handle, cancellationToken);
-                    }
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception) { }
+                var file = ordered[ordered.Length - 1 - (start + index) % overflow];
+                TryPruneImage(file.Name, cancellationToken);
             }
-            foreach (var file in new DirectoryInfo(_directory).EnumerateFiles("*.tmp"))
-                if (file.Name.Length == 101 && file.Name[64] == '.' && SafeCacheName(file.Name[..64] + ".img", ".img")
-                    && Guid.TryParseExact(file.Name.Substring(65, 32), "N", out _) && file.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-1))
-                    DeleteCacheEntry(file.FullName);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    private void TryPruneImage(string name, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var path = Path.Combine(_directory, name);
+        try
+        {
+            using var writer = GuardedStoreFile.HoldWriteGate(path);
+            cancellationToken.ThrowIfCancellationRequested();
+            // A later read may restore the parked image if the primary
+            // disappears. Leave both versions for normal recovery.
+            if (new GuardedStoreRecovery(path, GuardedStoreKind.Artwork).Pending) return;
+            using var handle = UninstallPathGuard.OpenOwnedFile(path, read: true);
+            DeleteVerifiedImage(handle, cancellationToken);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception) { }
     }
 
     private static int DeleteVerifiedImage(SafeFileHandle handle, CancellationToken cancellationToken)
@@ -761,8 +825,6 @@ internal sealed class ArtworkCache : IDisposable
         return image.Length;
     }
 
-    private static bool SafeCacheName(string name, string extension) => name.Length == 64 + extension.Length
-        && name.EndsWith(extension, StringComparison.Ordinal) && name.AsSpan(0, 64).IndexOfAnyExcept("0123456789abcdef") < 0;
     private static void DeleteCacheEntry(string path)
     {
         try

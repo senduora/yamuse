@@ -80,6 +80,7 @@ internal sealed partial class OfflineLibrary : IDisposable
     private sealed class StoragePaths(string directory)
     {
         internal string Directory { get; } = directory;
+        internal string Prefix { get; } = directory.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         internal string LibraryIndex { get; } = Path.Combine(directory, "library.index.json");
         internal string PlaylistIndex { get; } = Path.Combine(directory, "playlists.index.json");
     }
@@ -244,7 +245,7 @@ internal sealed partial class OfflineLibrary : IDisposable
             parents = HoldStorageParents(_indexPath);
             lock (_directoryState.IndexPublicationSync) index = parents.Complete ? OpenIndex(_indexPath) : null;
             LibraryCache snapshot;
-            lock (_cacheLock) snapshot = LoadLibrarySnapshot(ReadIndexSnapshot(index), force: false);
+            lock (_cacheLock) snapshot = LoadLibrarySnapshot(ReadIndexSnapshot(index, _libraryCache?.Stamp), force: false);
             var results = new DownloadCacheResult[requests.Count];
             for (var i = 0; i < requests.Count; i++)
             {
@@ -992,17 +993,23 @@ internal sealed partial class OfflineLibrary : IDisposable
     }
     private static MusicException DownloadInvalidated() => new("Состав офлайн-библиотеки изменился во время загрузки. Загрузка остановлена; повторите её при необходимости.");
     private static readonly SearchValues<char> InvalidFileNameChars = SearchValues.Create(Path.GetInvalidFileNameChars());
+    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789abcdefABCDEF");
     private static bool InvalidFileNameCharacter(char c) => char.IsControl(c) || InvalidFileNameChars.Contains(c);
+    private static bool ContainsControl(string value)
+    {
+        foreach (var c in value) if (char.IsControl(c)) return true;
+        return false;
+    }
 
     internal string ResolvePath(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName) || fileName != Path.GetFileName(fileName) || fileName.Contains(':')
-            || fileName.Any(InvalidFileNameCharacter)
+            || fileName.AsSpan().ContainsAny(InvalidFileNameChars) || ContainsControl(fileName)
             || fileName.EndsWith('.') || fileName.EndsWith(' ')
             || fileName.Equals("library.index.json", StringComparison.OrdinalIgnoreCase) || fileName.Equals("playlists.index.json", StringComparison.OrdinalIgnoreCase))
             throw new MusicException("Некорректный путь в индексе офлайн-библиотеки.");
         var result = Path.GetFullPath(Path.Combine(DirectoryPath, fileName));
-        if (!result.StartsWith(DirectoryPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (!result.StartsWith(Storage.Prefix, StringComparison.OrdinalIgnoreCase))
             throw new MusicException("Путь вышел за пределы папки музыки.");
         return result;
     }
@@ -1035,7 +1042,7 @@ internal sealed partial class OfflineLibrary : IDisposable
         lock (_cacheLock)
         {
             EnsureSafeDirectory();
-            return LoadLibrarySnapshot(ReadIndexSnapshot(_indexPath), force);
+            return LoadLibrarySnapshot(ReadIndexSnapshot(_indexPath, force ? null : _libraryCache?.Stamp), force);
         }
     }
 
@@ -1053,11 +1060,29 @@ internal sealed partial class OfflineLibrary : IDisposable
                 .ThenBy(entry => entry.Item.FileName, StringComparer.Ordinal)
                 .Select(entry => entry.Item).ToArray();
             _libraryCache = new(stamp, Array.AsReadOnly(items.ToArray()),
-                ordered.GroupBy(i => i.RequestId, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal),
-                ordered.GroupBy(i => i.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal));
+                IndexVariants(ordered, static item => item.RequestId), IndexVariants(ordered, static item => item.Id));
             return _libraryCache;
         }
         catch (JsonException) { throw new MusicException("Не удалось прочитать индекс офлайн-библиотеки. Аудиофайлы сохранены; index не перезаписывался."); }
+    }
+
+    private static Dictionary<string, OfflineItem[]> IndexVariants(OfflineItem[] ordered, Func<OfflineItem, string> key)
+    {
+        // Most tracks have a single file. Allocate a growing list only for
+        // multiple editions or qualities, preserving the exact sorted order.
+        var result = new Dictionary<string, OfflineItem[]>(ordered.Length, StringComparer.Ordinal);
+        Dictionary<string, List<OfflineItem>>? multiple = null;
+        foreach (var item in ordered)
+        {
+            var id = key(item);
+            if (!result.TryGetValue(id, out var first)) { result.Add(id, [item]); continue; }
+            multiple ??= new(StringComparer.Ordinal);
+            if (!multiple.TryGetValue(id, out var group)) multiple[id] = group = [first[0]];
+            group.Add(item);
+        }
+        if (multiple is not null)
+            foreach (var (id, group) in multiple) result[id] = group.ToArray();
+        return result;
     }
 
     internal IReadOnlyList<OfflineItem> ReadAudioIndex(SafeFileHandle handle)
@@ -1065,14 +1090,14 @@ internal sealed partial class OfflineLibrary : IDisposable
 
     private List<OfflineItem> ParseLibraryIndex(byte[] bytes)
     {
-        var items = JsonSerializer.Deserialize<List<OfflineItem>>(DecodeIndex(bytes), LibraryJson) ?? throw new JsonException();
+        var items = DeserializeIndex<List<OfflineItem>>(bytes, LibraryJson);
         foreach (var item in items)
         {
             if (item is null || string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.RequestId)
                 || item.Title is null || item.Artist is null || !TrackRow.ValidPrimaryArtistName(item.PrimaryArtistName)
                 || item.Album is null || string.IsNullOrWhiteSpace(item.Codec)
                 || item.DurationMs < 0 || item.Bitrate < 0 || item.ConfirmedBitrate is <= 0 || item.Bytes <= 0 || item.SavedUtc == default
-                || item.Sha256 is null || item.Sha256.Length != 64 || !item.Sha256.All(Uri.IsHexDigit)) throw new JsonException();
+                || !IsHash(item.Sha256)) throw new JsonException();
             ValidateArtists(item.Artists);
             ValidateAlbumId(item.AlbumId);
             _ = ResolvePath(item.FileName);
@@ -1088,7 +1113,7 @@ internal sealed partial class OfflineLibrary : IDisposable
             EnsureSafeDirectory();
             try
             {
-                var (stamp, bytes) = ReadIndexSnapshot(_playlistIndexPath);
+                var (stamp, bytes) = ReadIndexSnapshot(_playlistIndexPath, force ? null : _playlistCache?.Stamp);
                 if (!force && _playlistCache is { } cached && cached.Stamp == stamp) return cached;
                 var data = stamp.Exists ? ParsePlaylistIndex(bytes!) : new(1, []);
                 _playlistCache = new(stamp, Array.AsReadOnly(data.Playlists.Select(p => p with { Tracks = Array.AsReadOnly(p.Tracks.ToArray()) }).ToArray()));
@@ -1111,7 +1136,7 @@ internal sealed partial class OfflineLibrary : IDisposable
 
     private static OfflinePlaylistIndex ParsePlaylistIndex(byte[] bytes)
     {
-        var data = JsonSerializer.Deserialize<OfflinePlaylistIndex>(DecodeIndex(bytes), PlaylistJson) ?? throw new JsonException();
+        var data = DeserializeIndex<OfflinePlaylistIndex>(bytes, PlaylistJson);
         if (data.SchemaVersion != 1 || data.Playlists is null) throw new JsonException();
         foreach (var playlist in data.Playlists) ValidatePlaylist(playlist);
         if (data.Playlists.GroupBy(p => (p.Owner, p.Kind)).Any(g => g.Count() > 1)) throw new JsonException();
@@ -1125,25 +1150,52 @@ internal sealed partial class OfflineLibrary : IDisposable
         catch (Win32Exception error) { throw new IOException("Не удалось прочитать индекс офлайн-библиотеки.", error); }
     }
 
-    private (IndexStamp Stamp, byte[]? Bytes) ReadIndexSnapshot(string path)
+    private (IndexStamp Stamp, byte[]? Bytes) ReadIndexSnapshot(string path, IndexStamp? cached = null, bool stampOnly = false)
     {
         using var parents = HoldStorageParents(path);
         lock (_directoryState.IndexPublicationSync)
         {
             using var handle = parents.Complete ? OpenIndex(path) : null;
-            return ReadIndexSnapshot(handle);
+            return ReadIndexSnapshot(handle, cached, stampOnly);
         }
     }
 
-    private static (IndexStamp Stamp, byte[]? Bytes) ReadIndexSnapshot(SafeFileHandle? handle)
+    private static (IndexStamp Stamp, byte[]? Bytes) ReadIndexSnapshot(SafeFileHandle? handle, IndexStamp? cached = null, bool stampOnly = false)
     {
         if (handle is null) return (new(0, null, null), null);
         var revision = IndexRevision(handle);
         var length = RandomAccess.GetLength(handle);
         if (length > MaximumIndexBytes) throw new OfflineIndexSizeException();
+        // Even matching file identity and timestamps do not prove that the
+        // index is unchanged. Hash every byte on the same protected handle,
+        // without materializing a second multi-megabyte copy on a cache hit.
+        if (stampOnly || cached is { Exists: true } && cached.Length == length && cached.Revision == revision)
+        {
+            var stamp = new IndexStamp(length, revision, HashIndex(handle, length));
+            if (RandomAccess.GetLength(handle) != length || IndexRevision(handle) != revision) throw IndexChanged();
+            if (stampOnly || stamp == cached) return (stamp, null);
+        }
         byte[] bytes = length == 0 ? [] : GuardedStoreFile.ReadFromHandle(handle, MaximumIndexBytes) ?? throw IndexChanged();
         if (IndexRevision(handle) != revision || bytes.LongLength != length) throw IndexChanged();
         return (new(length, revision, Digest(bytes)), bytes);
+    }
+
+    private static string HashIndex(SafeFileHandle handle, long length)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            for (long offset = 0; offset < length;)
+            {
+                var read = RandomAccess.Read(handle, buffer.AsSpan(0, (int)Math.Min(buffer.Length, length - offset)), offset);
+                if (read == 0) throw IndexChanged();
+                hash.AppendData(buffer, 0, read);
+                offset += read;
+            }
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private sealed class OfflineIndexSizeException() : IOException("Индекс офлайн-библиотеки слишком большой. Файлы сохранены.");
@@ -1157,7 +1209,7 @@ internal sealed partial class OfflineLibrary : IDisposable
     private static readonly Encoding StrictUtf32LeIndex = new UTF32Encoding(false, false, true);
     private static readonly Encoding StrictUtf32BeIndex = new UTF32Encoding(true, false, true);
 
-    private static string DecodeIndex(byte[] bytes)
+    private static T DeserializeIndex<T>(byte[] bytes, JsonSerializerOptions options) where T : class
     {
         // Keep StreamReader's BOM formats without its lossy decoder fallback.
         var (encoding, preamble) = bytes switch
@@ -1169,7 +1221,15 @@ internal sealed partial class OfflineLibrary : IDisposable
             [0xef, 0xbb, 0xbf, ..] => (StrictUtf8Index, 3),
             _ => (StrictUtf8Index, 0)
         };
-        try { return encoding.GetString(bytes.AsSpan(preamble)); }
+        var payload = bytes.AsSpan(preamble);
+        try
+        {
+            if (encoding != StrictUtf8Index)
+                return JsonSerializer.Deserialize<T>(encoding.GetString(payload), options) ?? throw new JsonException();
+            // Check the entire input, including fields the JSON reader might skip.
+            _ = StrictUtf8Index.GetCharCount(payload);
+            return JsonSerializer.Deserialize<T>(payload, options) ?? throw new JsonException();
+        }
         catch (DecoderFallbackException error)
         { throw new JsonException("Индекс офлайн-библиотеки содержит повреждённую кодировку.", error); }
     }
@@ -1185,16 +1245,18 @@ internal sealed partial class OfflineLibrary : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         RecoverIndexPublicationUnderGate();
-        var serialized = JsonSerializer.Serialize(data, options);
-        if (expected.Length > MaximumIndexBytes || System.Text.Encoding.UTF8.GetByteCount(serialized) > MaximumIndexBytes)
-            throw new IOException("Индекс офлайн-библиотеки слишком большой. Файлы сохранены.");
+        if (expected.Length > MaximumIndexBytes) throw new OfflineIndexSizeException();
+        using var serialized = new PooledJsonBuffer(MaximumIndexBytes, (int)expected.Length);
+        try { serialized.Write(data, options); }
+        catch (JsonException) when (serialized.LimitExceeded) { throw new OfflineIndexSizeException(); }
+        var bytes = serialized.Written;
         using var parents = HoldStorageParents(path, create: true);
         var temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
         try
         {
             using var original = OpenIndex(path);
             if (requireIdentity is not null && (original is null || GetStorageFileIdentity(original) != requireIdentity)) throw IndexChanged();
-            CheckIndexStamp(ReadIndexSnapshot(original).Stamp, expected);
+            CheckIndexStamp(ReadIndexSnapshot(original, stampOnly: true).Stamp, expected);
             FileSecurityPreservation.FileRevision? originalRevision = null;
             if (original is not null)
             {
@@ -1209,17 +1271,15 @@ internal sealed partial class OfflineLibrary : IDisposable
             {
                 if (original is not null) FileSecurityPreservation.PrepareReplacement(original, handle, profileData: true);
                 else FileSecurityPreservation.CheckReplacementMetadata(handle);
-                var bytes = System.Text.Encoding.UTF8.GetBytes(serialized);
                 await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
-                output.Position = 0;
-                using var readback = new StreamReader(output, leaveOpen: true);
-                if (await readback.ReadToEndAsync(cancellationToken).ConfigureAwait(false) != serialized) throw new MusicException("Не прошла проверка сохранённого индекса офлайн-библиотеки.");
+                if (!await VerifyIndexBytesAsync(output, bytes, cancellationToken).ConfigureAwait(false))
+                    throw new MusicException("Не прошла проверка сохранённого индекса офлайн-библиотеки.");
                 cancellationToken.ThrowIfCancellationRequested();
                 if (original is not null) FileSecurityPreservation.PreserveBasicInformation(original, handle);
                 File.SetLastWriteTimeUtc(handle, DateTime.UtcNow);
                 output.Flush(flushToDisk: true);
-                var writtenStamp = new IndexStamp(output.Length, null, Digest(bytes));
+                var writtenStamp = new IndexStamp(output.Length, null, Digest(bytes.Span));
                 beforePublication?.Invoke();
                 TemporaryPublicationCheckpoint?.Invoke("index-before-publish");
                 attestStage?.Invoke(handle, writtenStamp);
@@ -1251,6 +1311,25 @@ internal sealed partial class OfflineLibrary : IDisposable
         catch (Win32Exception error) { throw new IOException("Не удалось сохранить индекс офлайн-библиотеки.", error); }
     }
 
+    private static async Task<bool> VerifyIndexBytesAsync(FileStream file, ReadOnlyMemory<byte> expected, CancellationToken token)
+    {
+        if (file.Length != expected.Length) return false;
+        file.Position = 0;
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            for (var offset = 0; offset < expected.Length;)
+            {
+                var size = Math.Min(buffer.Length, expected.Length - offset);
+                var read = await file.ReadAsync(buffer.AsMemory(0, size), token).ConfigureAwait(false);
+                if (read == 0 || !expected.Span.Slice(offset, read).SequenceEqual(buffer.AsSpan(0, read))) return false;
+                offset += read;
+            }
+            return file.Length == expected.Length;
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
     private static OfflinePlaylistTrack TrackMetadata(TrackRow track)
     {
         ArgumentNullException.ThrowIfNull(track);
@@ -1271,9 +1350,12 @@ internal sealed partial class OfflineLibrary : IDisposable
     private static void ValidateArtists(IReadOnlyList<ArtistReference>? artists)
     {
         if (artists is null) return; // Indexes written before artist navigation have no field.
-        foreach (var artist in artists)
-            if (artist is null || string.IsNullOrWhiteSpace(artist.Id) || artist.Id.Length > 512 || artist.Id.Any(char.IsControl)
+        for (var i = 0; i < artists.Count; i++)
+        {
+            var artist = artists[i];
+            if (artist is null || string.IsNullOrWhiteSpace(artist.Id) || artist.Id.Length > 512 || ContainsControl(artist.Id)
                 || string.IsNullOrWhiteSpace(artist.Name)) throw new JsonException();
+        }
     }
     private static bool SameTrackMetadata(OfflinePlaylistTrack left, OfflinePlaylistTrack right)
     {
@@ -1290,7 +1372,7 @@ internal sealed partial class OfflineLibrary : IDisposable
             && (left.Artists ?? []).SequenceEqual(right.Artists ?? []);
     private static void ValidateAlbumId(string? albumId)
     {
-        if (albumId is not null && (string.IsNullOrWhiteSpace(albumId) || albumId.Length > 512 || albumId.Any(char.IsControl))) throw new JsonException();
+        if (albumId is not null && (string.IsNullOrWhiteSpace(albumId) || albumId.Length > 512 || ContainsControl(albumId))) throw new JsonException();
     }
     private static void ValidatePlaylist(OfflinePlaylist playlist)
     {

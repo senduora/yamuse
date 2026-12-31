@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32.SafeHandles;
+using static YMusic.Native.StoredTrackMetadata;
 
 namespace YMusic.Native;
 
@@ -48,6 +49,7 @@ internal sealed class PlaybackStateStore
     internal const int CurrentVersion = 1;
     internal const int MaximumTracks = 10_000;
     internal const int MaximumBytes = 8 * 1024 * 1024;
+    private const int EncodedQueueThreshold = 512;
     internal const long MaximumDurationMs = 7L * 24 * 60 * 60 * 1000;
     internal const string FileName = "playback-state.json";
     private static ReadOnlySpan<byte> ClearedMarker => "{\"version\":0}"u8;
@@ -86,18 +88,24 @@ internal sealed class PlaybackStateStore
                 using var handle = parents.Complete ? GuardedStoreFile.OpenForRead(_path) : null;
                 if (handle is null) { LastReadStatus = PlaybackStateReadStatus.Missing; return null; }
                 using var stream = new FileStream(handle, FileAccess.Read);
-                if (stream.Length > MaximumBytes) throw new JsonException();
+                var length = stream.Length;
+                if (length > MaximumBytes) throw new JsonException();
                 // The opened handle bounds allocation and excludes concurrent writes;
                 // never read an unbounded string from an untrusted snapshot.
-                var bytes = new byte[checked((int)stream.Length)];
-                stream.ReadExactly(bytes);
-                var snapshot = ReadSnapshot(bytes);
-                if (snapshot is null) { LastReadStatus = PlaybackStateReadStatus.Missing; return null; }
-                if (!string.Equals(snapshot.AccountUid, accountUid, StringComparison.Ordinal))
-                { LastReadStatus = PlaybackStateReadStatus.OtherAccount; return null; }
-                RememberSnapshotFile(snapshot.AccountUid, handle, bytes);
-                LastReadStatus = PlaybackStateReadStatus.Loaded;
-                return Copy(snapshot);
+                var buffer = ArrayPool<byte>.Shared.Rent((int)length);
+                try
+                {
+                    var bytes = buffer.AsSpan(0, (int)length);
+                    stream.ReadExactly(bytes);
+                    var snapshot = ReadSnapshot(bytes);
+                    if (snapshot is null) { LastReadStatus = PlaybackStateReadStatus.Missing; return null; }
+                    if (!string.Equals(snapshot.AccountUid, accountUid, StringComparison.Ordinal))
+                    { LastReadStatus = PlaybackStateReadStatus.OtherAccount; return null; }
+                    RememberSnapshotFile(snapshot.AccountUid, handle, bytes);
+                    LastReadStatus = PlaybackStateReadStatus.Loaded;
+                    return Copy(snapshot);
+                }
+                finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
             }
             catch (JsonException) { LastReadStatus = PlaybackStateReadStatus.Invalid; return null; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
@@ -129,41 +137,39 @@ internal sealed class PlaybackStateStore
 
     private void SaveFrozen(PlaybackSnapshot frozen, long? expectedRevision, bool verifyExisting)
     {
-        // Both callers own a deep copy. Validate and serialize that exact
-        // copy once, keeping the stream alive through the atomic publication.
+        // The snapshot owns immutable metadata. Keep its serialized bytes
+        // exclusively leased until the atomic write and receipt are complete.
         Validate(frozen);
         var encoded = Volatile.Read(ref _encodedTracks);
         if (encoded is not null && !encoded.Matches(frozen)) encoded = null;
-        using var serialized = new BoundedJsonStream(encoded is null ? 0 : Math.Min(MaximumBytes, encoded.Bytes.Length + 4096));
+        using var serialized = new PooledJsonBuffer(MaximumBytes, encoded?.Bytes.Length ?? 0);
         try
         {
-            if (encoded is null && expectedRevision.HasValue && frozen.Tracks.Count >= 512)
+            if (encoded is null && expectedRevision.HasValue && frozen.Tracks.Count >= EncodedQueueThreshold)
             {
                 // Encode only the track array, using the normal size bound. The
                 // timestamp, position, occurrence and options are always new.
-                JsonSerializer.Serialize(serialized, frozen.Tracks, Json);
-                encoded = new(frozen.AccountUid, frozen.Tracks.ToArray(), serialized.ToArray());
-                serialized.SetLength(0);
+                serialized.Write(frozen.Tracks, Json);
+                encoded = new(frozen.AccountUid, frozen.Tracks is CapturedTracks capture ? capture : frozen.Tracks.ToArray(),
+                    serialized.Written.ToArray());
             }
-            if (encoded is null) JsonSerializer.Serialize(serialized, frozen, Json);
-            else JsonSerializer.Serialize(serialized, frozen with { Tracks = encoded }, CheckpointWriter);
+            if (encoded is null) serialized.Write(frozen, Json);
+            else serialized.Write(frozen with { Tracks = encoded }, CheckpointWriter);
         }
         catch (JsonException) when (serialized.LimitExceeded && frozen.Tracks.Any(track => track.CoverUri is not null))
         {
             // Optional artwork must fit around the queue and resume position.
             encoded = null;
-            serialized.SetLength(0);
-            JsonSerializer.Serialize(serialized, frozen with
+            serialized.Write(frozen with
             {
                 Tracks = frozen.Tracks.Select(track => track with { CoverUri = null }).ToArray()
             }, Json);
         }
-        var bytes = serialized.GetBuffer().AsMemory(0, checked((int)serialized.Length));
         lock (_gate)
         {
             var revision = Revisions.GetOrAdd(_path, 0);
             if (expectedRevision.HasValue && expectedRevision.Value != revision) return;
-            try { WriteAtomic(frozen.AccountUid, bytes, verifyExisting); }
+            try { WriteAtomic(frozen.AccountUid, serialized.Written, verifyExisting); }
             catch (Win32Exception error) { throw new IOException("Не удалось сохранить состояние воспроизведения.", error); }
             Volatile.Write(ref _encodedTracks, encoded);
             Revisions[_path] = revision + 1;
@@ -322,15 +328,7 @@ internal sealed class PlaybackStateStore
         (long Occurrence, TimeSpan Duration)? observedDuration = null)
     {
         ArgumentNullException.ThrowIfNull(queue);
-        var tracks = queue.Items.Select(row =>
-        {
-            var variant = row.IsOfflineLibraryRow ? row.PreferredLocalVariant : default;
-            return new PlaybackTrackState(row.Id, row.RequestId, row.Title, row.Artist, row.Album, row.DurationMs,
-                row.Available, CopyArtists(row.Artists), row.AlbumId, CheckedCover(row.CoverUri),
-                row.PrimaryArtistNameToPersist, row.IsOfflineLibraryRow, variant.RequestId, variant.Codec, variant.Bitrate,
-                variant.ConfirmedBitrate, variant.Sha256,
-                row.IsOfflineLibraryRow && variant.Sha256 is null ? row.RestoredLocalSha256 : null);
-        }).ToArray();
+        var tracks = CaptureTracks(accountUid, queue.Items);
         var index = queue.CurrentIndex;
         // The native bound applies to the position of this occurrence. Keep
         // catalogue duration available for preview detection after reopening.
@@ -338,11 +336,59 @@ internal sealed class PlaybackStateStore
         if (index >= 0 && observedDuration is { } native && native.Occurrence == queue.CurrentOccurrenceToken && native.Duration > TimeSpan.Zero)
             positionDurationMs = (long)Math.Ceiling(Math.Min(MaximumDurationMs, native.Duration.TotalMilliseconds));
         var priorities = queue.CapturePlayNextIndices();
-        var snapshot = new PlaybackSnapshot(CurrentVersion, accountUid, DateTimeOffset.UtcNow, Array.AsReadOnly(tracks), index,
+        var snapshot = new PlaybackSnapshot(CurrentVersion, accountUid, DateTimeOffset.UtcNow, tracks, index,
             index < 0 ? 0 : ClampPosition(positionSeconds, positionDurationMs ?? tracks[index].DurationMs), queue.Shuffle, queue.Repeat, sourceAlbum,
             priorities is null ? null : Array.AsReadOnly(priorities), positionDurationMs);
         Validate(snapshot);
         return snapshot;
+    }
+
+    // Queue edits replace Items. Between edits, only missing artwork, the
+    // opened offline variant and the contents of an artist list can change
+    // the persisted fields. Never keep the UI rows alive for this cache.
+    private static readonly ConditionalWeakTable<IReadOnlyList<TrackRow>, CapturedTracks> Captures = new();
+
+    private static CapturedTracks CaptureTracks(string accountUid, IReadOnlyList<TrackRow> rows)
+    {
+        if (rows.Count > MaximumTracks) throw new JsonException("Очередь слишком велика для сохранения.");
+        if (Captures.TryGetValue(rows, out var known) && known.Matches(accountUid, rows))
+            return known;
+        var tracks = new PlaybackTrackState[rows.Count];
+        var covers = new CoverLookup();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            var variant = row.IsOfflineLibraryRow ? row.PreferredLocalVariant : default;
+            tracks[i] = new(row.Id, row.RequestId, row.Title, row.Artist, row.Album, row.DurationMs,
+                row.Available, CopyArtists(row.Artists), row.AlbumId, covers.Resolve(row.CoverUri),
+                row.PrimaryArtistNameToPersist, row.IsOfflineLibraryRow, variant.RequestId, variant.Codec, variant.Bitrate,
+                variant.ConfirmedBitrate, variant.Sha256,
+                row.IsOfflineLibraryRow && variant.Sha256 is null ? row.RestoredLocalSha256 : null);
+        }
+        ValidateTracks(tracks);
+        var captured = new CapturedTracks(accountUid, tracks);
+        if (rows.Count > 0) Captures.AddOrUpdate(rows, captured);
+        return captured;
+    }
+
+    private sealed class CapturedTracks(string owner, PlaybackTrackState[] tracks)
+        : System.Collections.ObjectModel.ReadOnlyCollection<PlaybackTrackState>(tracks)
+    {
+        internal bool Matches(string accountUid, IReadOnlyList<TrackRow> rows)
+        {
+            if (owner != accountUid || rows.Count != Count) return false;
+            for (var i = 0; i < Count; i++)
+            {
+                var row = rows[i];
+                var saved = this[i];
+                if (row.CoverUri != saved.CoverUri && CheckedCover(row.CoverUri) != saved.CoverUri
+                    || !SameArtists(row.Artists, saved.Artists)) return false;
+                if (row.IsOfflineLibraryRow && row.PreferredLocalVariant != (saved.LocalSourceRequestId,
+                    saved.LocalSourceCodec, saved.LocalSourceBitrate, saved.LocalSourceConfirmedBitrate, saved.LocalSourceSha256))
+                    return false;
+            }
+            return true;
+        }
     }
 
     public static RestoredPlaybackQueue RestoreQueue(PlaybackSnapshot snapshot, OfflineLibrary offline, bool localOnly = false)
@@ -436,13 +482,11 @@ internal sealed class PlaybackStateStore
             LocalPath = track.OfflineOnly && track.LocalSourceRequestId is not null ? path : null,
             LocalQuality = track.OfflineOnly && track.LocalSourceRequestId is not null ? quality : null
         };
-    // ArtistReference is an immutable record. Only the owning array needs isolation.
-    private static IReadOnlyList<ArtistReference> CopyArtists(IReadOnlyList<ArtistReference> artists)
-        => Array.AsReadOnly(artists.ToArray());
     private static PlaybackSnapshot Copy(PlaybackSnapshot snapshot)
         => snapshot with
         {
-            Tracks = Array.AsReadOnly(snapshot.Tracks.Select(track => track with { Artists = CopyArtists(track.Artists) }).ToArray()),
+            Tracks = snapshot.Tracks is CapturedTracks ? snapshot.Tracks
+                : Array.AsReadOnly(snapshot.Tracks.Select(track => track with { Artists = CopyArtists(track.Artists) }).ToArray()),
             PlayNextIndices = snapshot.PlayNextIndices is { } priorities ? Array.AsReadOnly(priorities.ToArray()) : null,
             PositionSeconds = snapshot.CurrentIndex < 0 ? 0
                 : ClampPosition(snapshot.PositionSeconds, snapshot.PositionDurationMs ?? snapshot.Tracks[snapshot.CurrentIndex].DurationMs)
@@ -463,7 +507,15 @@ internal sealed class PlaybackStateStore
             || indices.Any(index => index < 0 || index >= snapshot.Tracks.Count || index == snapshot.CurrentIndex)
             || indices.Distinct().Count() != indices.Count))
             throw new JsonException("Некорректная очерёдность следующих треков.");
-        foreach (var track in snapshot.Tracks)
+        // Only our own deep-frozen capture has already passed this check.
+        // Envelopes, disk input and caller-provided lists are always validated.
+        if (snapshot.Tracks is not CapturedTracks) ValidateTracks(snapshot.Tracks);
+    }
+
+    private static void ValidateTracks(IReadOnlyList<PlaybackTrackState> tracks)
+    {
+        var covers = new CoverLookup();
+        foreach (var track in tracks)
         {
             if (track is null || !ValidId(track.Id) || !ValidRequestId(track.RequestId, track.Id)
                 || track.AlbumId is not null && !ValidId(track.AlbumId)
@@ -474,39 +526,22 @@ internal sealed class PlaybackStateStore
                 || track.LocalSourceSha256 is { } sha256 && (track.LocalSourceBitrate is null || !ValidDigest(sha256))
                 || track.ExpectedLocalSourceSha256 is { } expected && (track.LocalSourceBitrate is null || track.LocalSourceSha256 is not null
                     || !ValidDigest(expected))
-                || track.CoverUri is not null && CheckedCover(track.CoverUri) is null
                 || !ValidText(track.Title) || !ValidText(track.Artist) || !ValidText(track.Album)
+                || track.CoverUri is not null && covers.Resolve(track.CoverUri) is null
                 || !TrackRow.ValidPrimaryArtistName(track.PrimaryArtistName)
                 || track.DurationMs < 0 || track.DurationMs > MaximumDurationMs || track.Artists is null || track.Artists.Count > 100)
                 throw new JsonException("Некорректные метаданные сохранённого трека.");
-            foreach (var artist in track.Artists)
+            for (var index = 0; index < track.Artists.Count; index++)
+            {
+                var artist = track.Artists[index];
                 if (artist is null || !ValidId(artist.Id) || !ValidText(artist.Name)) throw new JsonException();
+            }
         }
-    }
-
-    // The five-second checkpoint retains the same immutable strings between captures.
-    // A new string (including one read from disk) always goes through the full check.
-    private static readonly ConditionalWeakTable<string, string> CheckedCovers = new();
-    private static string? CheckedCover(string? value)
-    {
-        if (value is null) return null;
-        if (CheckedCovers.TryGetValue(value, out var cached)) return cached;
-        if (ArtworkUri.Metadata(value) is not { } normalized) return null;
-        if (normalized == value) normalized = value;
-        CheckedCovers.TryAdd(value, normalized);
-        return normalized;
     }
 
     private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789ABCDEFabcdef");
     private static bool ValidDigest(string digest) => digest.Length == 64 && !digest.AsSpan().ContainsAnyExcept(HexDigits);
 
-    private static bool ValidId(ReadOnlySpan<char> id)
-    {
-        if (id.Length is 0 or > 512) return false;
-        foreach (var c in id)
-            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) return false;
-        return true;
-    }
     internal static bool ValidRequestId(string? requestId, string id)
     {
         if (requestId == id) return true;
@@ -514,17 +549,10 @@ internal sealed class PlaybackStateStore
         return requestId is { Length: <= 1025 } && requestId.Length > prefix.Length && requestId[prefix.Length] == ':'
             && requestId.AsSpan().StartsWith(prefix, StringComparison.Ordinal) && ValidId(requestId.AsSpan(prefix.Length + 1));
     }
-    private static bool ValidText(string? value)
-    {
-        if (value is null || value.Length > 4096) return false;
-        foreach (var c in value)
-            if (char.IsControl(c)) return false;
-        return true;
-    }
 
     // A single immutable array from this store's last successful checkpoint.
     // Compare every record field, including the contents of the nested list.
-    private sealed class EncodedTracks(string accountUid, PlaybackTrackState[] tracks, byte[] bytes)
+    private sealed class EncodedTracks(string accountUid, IList<PlaybackTrackState> tracks, byte[] bytes)
         : System.Collections.ObjectModel.ReadOnlyCollection<PlaybackTrackState>(tracks)
     {
         internal ReadOnlyMemory<byte> Bytes { get; } = bytes;
@@ -532,11 +560,12 @@ internal sealed class PlaybackStateStore
         internal bool Matches(PlaybackSnapshot snapshot)
         {
             if (snapshot.AccountUid != accountUid || snapshot.Tracks.Count != Count) return false;
+            if (ReferenceEquals(Items, snapshot.Tracks)) return true;
             for (var i = 0; i < Count; i++)
             {
                 var before = this[i];
                 var now = snapshot.Tracks[i];
-                if (before with { Artists = now.Artists } != now || !before.Artists.SequenceEqual(now.Artists))
+                if (before with { Artists = now.Artists } != now || !SameArtists(before.Artists, now.Artists))
                     return false;
             }
             return true;
@@ -555,22 +584,5 @@ internal sealed class PlaybackStateStore
 
         public override IReadOnlyList<PlaybackTrackState> Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
             => throw new NotSupportedException();
-    }
-
-    private sealed class BoundedJsonStream(int capacity) : MemoryStream(capacity)
-    {
-        public bool LimitExceeded { get; private set; }
-        public override void Write(byte[] buffer, int offset, int count)
-        { CheckLength(count); base.Write(buffer, offset, count); }
-        public override void Write(ReadOnlySpan<byte> buffer)
-        { CheckLength(buffer.Length); base.Write(buffer); }
-        public override void WriteByte(byte value)
-        { CheckLength(1); base.WriteByte(value); }
-        private void CheckLength(int count)
-        {
-            if (Length + count <= MaximumBytes) return;
-            LimitExceeded = true;
-            throw new JsonException("Очередь слишком велика для сохранения.");
-        }
     }
 }

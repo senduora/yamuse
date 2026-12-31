@@ -4,6 +4,7 @@
 
 | Выпуск | Опубликован (UTC) | Предыдущий опубликованный выпуск |
 | --- | --- | --- |
+| [0.10.2](RELEASE-NOTES-0.10.2.md) · [GitHub](https://github.com/senduora/yamuse/releases/tag/v0.10.2) | 2026-12-30 19:33:12 | 0.10.1 |
 | [0.10.1](RELEASE-NOTES-0.10.1.md) · [GitHub](https://github.com/senduora/yamuse/releases/tag/v0.10.1) | 2026-12-29 11:44:28 | 0.10.0 |
 | [0.10.0](RELEASE-NOTES-0.10.0.md) · [GitHub](https://github.com/senduora/yamuse/releases/tag/v0.10.0) | 2026-12-19 01:53:42 | 0.9.5 |
 | [0.9.5](RELEASE-NOTES-0.9.5.md) · [GitHub](https://github.com/senduora/yamuse/releases/tag/v0.9.5) | 2026-12-17 00:04:30 | 0.9.4 |
